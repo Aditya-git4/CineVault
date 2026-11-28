@@ -32,7 +32,8 @@ class PlaybackRepository(
     val playbackProvider: MovieBoxPlaybackProvider,
     private val serverConfigRepository: ServerConfigRepository? = null,
     private val db: FirebaseFirestore? = null,
-    private val ownerEmail: String = "jaiswaladitya880@gmail.com"
+    private val ownerEmail: String = "jaiswaladitya880@gmail.com",
+    private val idTokenProvider: (suspend (forceRefresh: Boolean) -> String?)? = null
 ) {
     private val confirmedMappings = ConcurrentHashMap<String, MovieBoxMappingMatch>()
 
@@ -262,10 +263,11 @@ class PlaybackRepository(
         val cachedMbId = movieboxSubjectIdHint.ifBlank { confirmedMappings[canonicalMediaId]?.movieboxSubjectId.orEmpty() }
 
         if (config.hasAnyCloudBackend) {
-            val idToken = getOptionalFirebaseIdToken()
+            var idToken = getOptionalFirebaseIdToken(forceRefresh = false)
+            var attemptedTokenRefresh = false
             var lastCloudOutcome: MovieBoxPlaybackProvider.StreamResolutionOutcome? = null
             for (backendUrl in config.workerCandidateUrls) {
-                val cloudOutcome = playbackProvider.fetchCloudSources(
+                var cloudOutcome = playbackProvider.fetchCloudSources(
                     workerBaseUrl = backendUrl,
                     canonicalMediaId = canonicalMediaId,
                     movieboxSubjectId = MovieBoxSubjectMatcher.extractRawMovieBoxId(cachedMbId).orEmpty(),
@@ -280,6 +282,30 @@ class PlaybackRepository(
                     externalIds = externalIds,
                     firebaseIdToken = idToken
                 )
+                // If an authenticated user's cached Firebase ID token was rejected (e.g. expired),
+                // force-refresh once through Firebase Authentication and retry the request.
+                if (cloudOutcome.state == PlaybackAvailabilityState.AUTHENTICATION_REQUIRED && !attemptedTokenRefresh) {
+                    attemptedTokenRefresh = true
+                    val refreshedToken = getOptionalFirebaseIdToken(forceRefresh = true)
+                    if (!refreshedToken.isNullOrBlank() && refreshedToken != idToken) {
+                        idToken = refreshedToken
+                        cloudOutcome = playbackProvider.fetchCloudSources(
+                            workerBaseUrl = backendUrl,
+                            canonicalMediaId = canonicalMediaId,
+                            movieboxSubjectId = MovieBoxSubjectMatcher.extractRawMovieBoxId(cachedMbId).orEmpty(),
+                            mediaType = mediaType,
+                            seasonNumber = seasonNumber,
+                            episodeNumber = episodeNumber,
+                            languageId = languageSubjectId.orEmpty(),
+                            audioPreference = audioPreference,
+                            title = title,
+                            originalTitle = originalTitle,
+                            releaseYear = releaseYear,
+                            externalIds = externalIds,
+                            firebaseIdToken = refreshedToken
+                        )
+                    }
+                }
                 if (cloudOutcome.state != PlaybackAvailabilityState.PROVIDER_UNAVAILABLE) {
                     return cloudOutcome
                 }
@@ -450,9 +476,14 @@ class PlaybackRepository(
         }
     }
 
-    private suspend fun getOptionalFirebaseIdToken(): String? = runCatching {
-        Firebase.auth.currentUser?.getIdToken(false)?.await()?.token
-    }.getOrNull()
+    private suspend fun getOptionalFirebaseIdToken(forceRefresh: Boolean = false): String? {
+        idTokenProvider?.let { provider ->
+            return runCatching { provider(forceRefresh) }.getOrNull()
+        }
+        return runCatching {
+            Firebase.auth.currentUser?.getIdToken(forceRefresh)?.await()?.token
+        }.getOrNull()
+    }
 
     private companion object {
         const val TAG = "PlaybackRepo"

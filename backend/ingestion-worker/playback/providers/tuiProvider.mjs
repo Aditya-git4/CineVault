@@ -18,6 +18,8 @@ import {
   normalizeSubtitle
 } from '../types.mjs';
 
+export const MIN_INTERNAL_TOKEN_LEN = 16;
+
 export class TuiProvider {
   constructor({
     baseUrl = '',
@@ -34,14 +36,15 @@ export class TuiProvider {
     this.baseUrl = String(baseUrl || '').trim().replace(/\/+$/, '');
     this.internalToken = String(internalToken || '').trim();
     this.requestedEnabled = Boolean(enabled);
-    // Security invariant: never send unauthenticated requests to internal Rust provider
-    this.enabled = this.requestedEnabled && this.baseUrl.length > 0 && this.internalToken.length > 0;
+    // Security invariant: never activate or send requests without a strong internal token
+    this.hasValidToken = this.internalToken.length >= MIN_INTERNAL_TOKEN_LEN;
+    this.enabled = this.requestedEnabled && this.baseUrl.length > 0 && this.hasValidToken;
     this.timeoutMs = timeoutMs;
     this.fetchImpl = fetchImpl;
   }
 
   get isConfigured() {
-    return this.baseUrl.length > 0 && this.internalToken.length > 0;
+    return this.baseUrl.length > 0 && this.hasValidToken;
   }
 
   headers() {
@@ -88,13 +91,15 @@ export class TuiProvider {
         message: 'TUI_PROVIDER_BASE_URL is required (e.g. http://cinevault-tui-provider:8090)'
       };
     }
-    if (!this.internalToken) {
+    if (!this.hasValidToken) {
       return {
         healthy: false,
         configured: false,
         enabled: false,
         authRequired: true,
-        message: 'TUI_PROVIDER_INTERNAL_TOKEN is required when TUI_PROVIDER_ENABLED=true'
+        message: this.internalToken.length === 0
+          ? 'TUI_PROVIDER_INTERNAL_TOKEN is required when TUI_PROVIDER_ENABLED=true'
+          : `TUI_PROVIDER_INTERNAL_TOKEN must be at least ${MIN_INTERNAL_TOKEN_LEN} characters`
       };
     }
 

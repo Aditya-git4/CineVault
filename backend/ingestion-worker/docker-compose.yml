@@ -5,7 +5,7 @@ services:
       dockerfile: Dockerfile
     container_name: cinevault-backend
     ports:
-      - "${PORT:-8080}:8080"
+      - "127.0.0.1:${PORT:-8080}:8080"
     env_file:
       - .env
     environment:

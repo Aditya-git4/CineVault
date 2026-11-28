@@ -69,6 +69,38 @@ test('TuiProvider refuses activation safely when TUI_PROVIDER_ENABLED=true witho
   }
 });
 
+test('TuiProvider refuses activation safely when TUI_PROVIDER_INTERNAL_TOKEN is shorter than 16 characters', async () => {
+  let rustCalls = 0;
+  const mockRust = await startServer((_req, res) => {
+    rustCalls += 1;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ status: 'healthy' }));
+  });
+
+  const backend = await createCineVaultBackend({
+    disableFirebase: true,
+    env: {
+      TUI_PROVIDER_ENABLED: 'true',
+      TUI_PROVIDER_BASE_URL: mockRust.url,
+      TUI_PROVIDER_INTERNAL_TOKEN: 'too-short'
+    }
+  });
+  const api = await startServer(backend.handler);
+
+  try {
+    const health = await (await fetch(`${api.url}/api/playback/health`)).json();
+    const tuiHealth = health.providers.find((p) => p.id === 'tui');
+    assert.equal(tuiHealth.enabled, false);
+    assert.equal(tuiHealth.healthy, false);
+    assert.equal(tuiHealth.authRequired, true);
+    assert.match(tuiHealth.message, /at least 16 characters/i);
+    assert.equal(rustCalls, 0, 'Must never call Rust service with weak/short internal token');
+  } finally {
+    api.server.close();
+    mockRust.server.close();
+  }
+});
+
 test('server.mjs registers TuiProvider, returns it on /api/playback/providers, sends X-Internal-Token, and deduplicates MovieBox', async () => {
   const internalSecret = 'test-internal-secret-99';
   let sawExcludeMovieBox = false;

@@ -1,11 +1,26 @@
-node_modules
+# Exclude secrets, local environment files, dependencies, git metadata, logs, and build artefacts
+.git
+.gitignore
 .env
 .env.*
 !.env.example
 secrets/
 *firebase-admin*.json
+*firebase-adminsdk*.json
 *service-account*.json
+*service_account*.json
 *.pem
 *.key
+node_modules/
+npm-debug.log*
+logs/
+*.log
+tmp/
+*.tmp
+*.swp
+.DS_Store
+coverage/
+dist/
+build/
 tests/
 *.test.mjs

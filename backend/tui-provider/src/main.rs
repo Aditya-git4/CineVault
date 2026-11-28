@@ -17,16 +17,16 @@ use serde::Deserialize;
 use serde_json::json;
 use subtle::ConstantTimeEq;
 use tower_http::limit::RequestBodyLimitLayer;
-use tracing::{info, warn};
+use tracing::{error, info};
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, MIN_INTERNAL_TOKEN_LEN};
 use crate::models::{PlaybackStatus, ProviderError};
 use crate::service::TuiProviderService;
 
 #[derive(Clone)]
 struct AppState {
     service: Arc<TuiProviderService>,
-    internal_token: Option<String>,
+    internal_token: String,
 }
 
 #[derive(Deserialize)]
@@ -60,21 +60,22 @@ struct PlaybackParams {
 
 /// Constant-time authentication middleware for internal Node.js <-> Rust communication.
 /// Enforces `X-Internal-Token` or `Authorization: Bearer <token>` on ALL `/api/tui/*` endpoints.
-/// Fails closed with 503 if `TUI_PROVIDER_INTERNAL_TOKEN` is unset.
+/// Fails closed if the configured token is somehow empty/too short.
 async fn verify_internal_auth(
     State(state): State<AppState>,
     req: Request,
     next: Next,
 ) -> Response {
-    let Some(expected) = state.internal_token.as_deref() else {
+    let expected = state.internal_token.trim();
+    if expected.len() < MIN_INTERNAL_TOKEN_LEN {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({
-                "error": "TUI_PROVIDER_INTERNAL_TOKEN is not configured; internal provider API is locked."
+                "error": "TUI_PROVIDER_INTERNAL_TOKEN is not validly configured; internal provider API is locked."
             })),
         )
             .into_response();
-    };
+    }
 
     let provided = extract_token(req.headers());
     let authorized = provided
@@ -276,6 +277,26 @@ async fn api_sources(
     (status, Json(result))
 }
 
+fn build_router(state: AppState) -> Router {
+    let protected_api = Router::new()
+        .route("/api/tui/health", get(api_health))
+        .route("/api/tui/providers", get(api_providers))
+        .route("/api/tui/search", get(api_search))
+        .route("/api/tui/details", get(api_details))
+        .route("/api/tui/availability", get(api_availability))
+        .route("/api/tui/sources", get(api_sources))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            verify_internal_auth,
+        ));
+
+    Router::new()
+        .route("/healthz", get(liveness_healthz))
+        .merge(protected_api)
+        .layer(RequestBodyLimitLayer::new(64 * 1024))
+        .with_state(state)
+}
+
 async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
@@ -308,35 +329,23 @@ async fn main() {
         .init();
 
     let config = AppConfig::from_env();
-    if config.internal_token.is_none() {
-        warn!("TUI_PROVIDER_INTERNAL_TOKEN is not set; keep this service strictly on an internal Docker network.");
-    }
+    let internal_token = match config.validate_internal_token() {
+        Ok(token) => token,
+        Err(reason) => {
+            error!("{}", reason);
+            std::process::exit(1);
+        }
+    };
 
     let service = TuiProviderService::from_config(&config)
         .expect("Failed to initialize TuiProviderService HTTP client");
 
     let state = AppState {
         service: Arc::new(service),
-        internal_token: config.internal_token.clone(),
+        internal_token,
     };
 
-    let protected_api = Router::new()
-        .route("/api/tui/health", get(api_health))
-        .route("/api/tui/providers", get(api_providers))
-        .route("/api/tui/search", get(api_search))
-        .route("/api/tui/details", get(api_details))
-        .route("/api/tui/availability", get(api_availability))
-        .route("/api/tui/sources", get(api_sources))
-        .route_layer(middleware::from_fn_with_state(
-            state.clone(),
-            verify_internal_auth,
-        ));
-
-    let app = Router::new()
-        .route("/healthz", get(liveness_healthz))
-        .merge(protected_api)
-        .layer(RequestBodyLimitLayer::new(64 * 1024))
-        .with_state(state);
+    let app = build_router(state);
 
     let addr: SocketAddr = format!("{}:{}", config.host, config.port)
         .parse()
@@ -355,4 +364,111 @@ async fn main() {
         .with_graceful_shutdown(shutdown_signal())
         .await
         .expect("HTTP server failed");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn test_config(token: Option<&str>) -> AppConfig {
+        AppConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            internal_token: token.map(str::to_string),
+            request_timeout: Duration::from_secs(2),
+            max_concurrency: 4,
+            moviebox_upstream_url: None,
+            moviebox_auth_token: None,
+            fourkhdhub_upstream_url: None,
+            dramachi_upstream_url: None,
+            stremio_addon_urls: vec![],
+        }
+    }
+
+    #[test]
+    fn startup_refuses_missing_or_short_token() {
+        assert!(test_config(None).validate_internal_token().is_err());
+        assert!(test_config(Some("too-short")).validate_internal_token().is_err());
+        assert!(test_config(Some("0123456789abcdef0123456789abcdef"))
+            .validate_internal_token()
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn api_tui_requires_internal_token_while_healthz_stays_accessible() {
+        let secret = "0123456789abcdef0123456789abcdef";
+        let cfg = test_config(Some(secret));
+        let service = TuiProviderService::from_config(&cfg).unwrap();
+        let app = build_router(AppState {
+            service: Arc::new(service),
+            internal_token: secret.to_string(),
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{}", addr);
+
+        // 1. /healthz stays accessible for internal Docker healthchecks without auth
+        let hz = client.get(format!("{}/healthz", base)).send().await.unwrap();
+        assert_eq!(hz.status(), StatusCode::OK);
+
+        // 2. /api/tui/* without token or with wrong token returns 401
+        let unauth = client
+            .get(format!("{}/api/tui/providers", base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let wrong = client
+            .get(format!("{}/api/tui/health", base))
+            .header("X-Internal-Token", "wrong-token-value-123456")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. /api/tui/* with valid X-Internal-Token returns 200
+        let ok = client
+            .get(format!("{}/api/tui/providers", base))
+            .header("X-Internal-Token", secret)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn middleware_fails_closed_with_503_if_internal_token_is_empty() {
+        let cfg = test_config(None);
+        let service = TuiProviderService::from_config(&cfg).unwrap();
+        let app = build_router(AppState {
+            service: Arc::new(service),
+            internal_token: String::new(),
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .get(format!("http://{}/api/tui/health", addr))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        handle.abort();
+    }
 }

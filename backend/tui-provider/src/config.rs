@@ -1,6 +1,10 @@
 use std::env;
 use std::time::Duration;
 
+/// Minimum length enforced for `TUI_PROVIDER_INTERNAL_TOKEN` so weak or empty
+/// secrets can never unlock the internal Rust provider API.
+pub const MIN_INTERNAL_TOKEN_LEN: usize = 16;
+
 /// Server-side runtime configuration for the optional headless Rust provider service.
 /// All upstream URLs and internal auth secrets come strictly from environment variables.
 #[derive(Debug, Clone)]
@@ -60,6 +64,26 @@ impl AppConfig {
             stremio_addon_urls,
         }
     }
+
+    /// Validates that `TUI_PROVIDER_INTERNAL_TOKEN` is set and meets minimum length.
+    /// The service MUST refuse startup when this returns `Err`.
+    pub fn validate_internal_token(&self) -> Result<String, String> {
+        validate_internal_token_str(self.internal_token.as_deref())
+    }
+}
+
+pub fn validate_internal_token_str(raw: Option<&str>) -> Result<String, String> {
+    let token = raw.map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
+        "TUI_PROVIDER_INTERNAL_TOKEN is required; refusing to start unauthenticated cinevault-tui-provider."
+            .to_string()
+    })?;
+    if token.len() < MIN_INTERNAL_TOKEN_LEN {
+        return Err(format!(
+            "TUI_PROVIDER_INTERNAL_TOKEN is too short (minimum {} characters required); refusing to start cinevault-tui-provider.",
+            MIN_INTERNAL_TOKEN_LEN
+        ));
+    }
+    Ok(token.to_string())
 }
 
 fn read_non_empty(key: &str) -> Option<String> {
@@ -73,4 +97,31 @@ fn read_url(key: &str) -> Option<String> {
     read_non_empty(key)
         .map(|v| v.trim_end_matches('/').to_string())
         .filter(|v| v.starts_with("http://") || v.starts_with("https://"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_missing_or_blank_internal_token() {
+        assert!(validate_internal_token_str(None).is_err());
+        assert!(validate_internal_token_str(Some("")).is_err());
+        assert!(validate_internal_token_str(Some("    ")).is_err());
+    }
+
+    #[test]
+    fn rejects_short_internal_token() {
+        assert!(validate_internal_token_str(Some("short-token")).is_err());
+        assert!(validate_internal_token_str(Some("123456789012345")).is_err());
+    }
+
+    #[test]
+    fn accepts_strong_internal_token() {
+        let valid = "0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            validate_internal_token_str(Some(valid)).unwrap(),
+            valid.to_string()
+        );
+    }
 }

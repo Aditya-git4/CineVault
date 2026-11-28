@@ -411,10 +411,25 @@ class MovieBoxPlaybackProvider(
             val statusStr = root?.let { firstString(it, "status", "state") }.orEmpty()
             val mappedState = parseAvailabilityState(statusStr)
 
+            val serverMessage = root?.str("message").orEmpty().ifBlank { root?.str("error").orEmpty() }
+
             if (resp.code == 401 || resp.code == 403) {
                 return@withContext StreamResolutionOutcome(
                     state = mappedState ?: PlaybackAvailabilityState.AUTHENTICATION_REQUIRED,
-                    message = root?.str("message").orEmpty().ifBlank { "Sign in or entitlement required by the playback service." }
+                    message = serverMessage.ifBlank { "Sign in or entitlement required by the playback service." }
+                )
+            }
+            if (resp.code == 429) {
+                val retryAfterSec = root?.str("retryAfterSec")?.toIntOrNull()?.takeIf { it > 0 }
+                val retryHint = if (retryAfterSec != null) {
+                    "Too many playback requests. Please wait $retryAfterSec seconds and retry."
+                } else {
+                    "Too many playback requests. Please wait a moment and retry."
+                }
+                return@withContext StreamResolutionOutcome(
+                    state = PlaybackAvailabilityState.PROVIDER_UNAVAILABLE,
+                    message = serverMessage.ifBlank { retryHint },
+                    detailHint = retryHint
                 )
             }
             if (resp.code !in 200..299) {
@@ -424,7 +439,7 @@ class MovieBoxPlaybackProvider(
                 }
                 return@withContext StreamResolutionOutcome(
                     state = fallbackState,
-                    message = root?.str("message").orEmpty().ifBlank { "Playback API returned HTTP ${resp.code}." }
+                    message = serverMessage.ifBlank { "Playback API returned HTTP ${resp.code}." }
                 )
             }
             val bundle = parsePlayInfoBundle(

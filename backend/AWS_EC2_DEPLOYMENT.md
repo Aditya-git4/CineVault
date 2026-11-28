@@ -1,94 +1,67 @@
 # CineVault AWS EC2 Production Deployment Guide
 
-> **Verified Target Machine:** AWS EC2 **`m7i-flex.large`** (2 vCPU, 8 GB RAM, 20 GB `gp3` EBS, AMD64)
-> **OS:** **Ubuntu 26.04.1 LTS** in **`ap-south-1`** (Mumbai)
-> **Pre-installed Runtime:** **Docker Engine** and **Docker Compose v2** are already installed on this host — **do not reinstall Docker**.
-> **Transcoding Policy:** **Zero video transcoding** runs on EC2. Android Media3 streams directly from resolved HLS/DASH/MP4 CDN URLs.
+> **Target Machine:** AWS EC2 **`m7i-flex.large`** (2 vCPU, 8 GB RAM, 20 GB `gp3`, AMD64)
+> **Operating System:** **Ubuntu 26.04.1 LTS** in **`ap-south-1`**
+> **Pre-installed Runtime:** **Docker Engine** and **Docker Compose v2** are already installed — **do not reinstall Docker**.
+> **Initial HTTPS Method:** **Cloudflare Quick Tunnel** (`--profile quick-tunnel`) — **no domain and no Cloudflare account required**.
+> **Transcoding Policy:** **Zero video transcoding** runs on EC2. Android Media3 streams directly from resolved CDN URLs.
 
 ---
 
-## 1. Architecture & Component Separation
+## 1. Architecture & Compose Profiles
 
-CineVault keeps its **cloud catalogue & user data** in Firebase Firestore while hosting its **playback coordinator and optional upstream services** on your EC2 host:
+CineVault keeps its cloud catalogue and personal user data in **Firebase Firestore** and runs its playback coordinator + optional upstream services on your EC2 host using Docker Compose profiles:
 
-| Component | Container / Host | Internal Port | Public Port? | Required? | Purpose |
-| :--- | :--- | :---: | :---: | :---: | :--- |
-| **Caddy Reverse Proxy** | `cinevault-caddy` | 80 / 443 | **Yes (`80`, `443`)** | **Yes** | Automatic Let's Encrypt HTTPS, TLS termination, scrubbed access logs |
-| **CineVault Node Coordinator** | `cinevault-backend` | `8080` | **NO** | **Yes** | Node 26 Active LTS API (`/health`, `/api/playback/*`, `/sync/*`), Firebase Admin verification, rate limiting, provider health monitoring |
-| **MovieBox FastAPI Upstream** | `cinevault-moviebox-api` | `8000` | **NO** | Optional (`--profile moviebox`) | Separate third-party upstream from [`solo12345689/moviebox-internal-api`](https://github.com/solo12345689/moviebox-internal-api). Distinct from CineVault's Node coordinator. |
-| **Headless Rust TUI Provider** | `cinevault-tui-provider` | `8090` | **NO** | Optional (`--profile tui`) | Headless Rust provider inspired by `MovieBox-Tui` traits; disabled by default; requires `TUI_PROVIDER_INTERNAL_TOKEN` |
-| **External Upstreams (MX Player / AniFlow / HiAnime / TUI sub-providers)** | Deployed separately | N/A | N/A | Optional | Not bundled in this repo; leave their `*_BASE_URL` env vars empty unless you host real upstream endpoints |
+| Service | Compose Profile | Internal Port | Public Host Ports | Purpose |
+| :--- | :--- | :---: | :---: | :--- |
+| **`cinevault-backend`** | *(default / always on)* | `8080` | **None** | Node.js 26 Active LTS API (`/health`, `/api/playback/*`, `/sync/*`), Firebase Admin auth, rate limiting, provider health monitoring |
+| **`cloudflared`** | `quick-tunnel` | — | **None** | Initial temporary HTTPS endpoint (`https://<random>.trycloudflare.com`) forwarding privately to `http://cinevault-backend:8080` |
+| **`caddy`** | `domain-tls` *(optional)* | 80 / 443 | `80`, `443` *(only when enabled)* | Optional custom-domain Let's Encrypt HTTPS reverse proxy; **never starts** in Quick Tunnel mode |
+| **`moviebox-api`** | `moviebox` *(optional)* | `8000` | **None** | Separate FastAPI upstream built from [`solo12345689/moviebox-internal-api`](https://github.com/solo12345689/moviebox-internal-api) |
+| **`cinevault-tui-provider`** | `tui` *(optional)* | `8090` | **None** | Headless Rust provider (`MovieBox-Tui` trait architecture); refuses startup if `TUI_PROVIDER_INTERNAL_TOKEN` is missing or `< 16` chars |
 
-### Security & Networking Invariants
-- **Only Caddy** exposes ports `80` and `443` to the public internet.
-- Internal ports **`8080`**, **`8090`**, and **`8000`** are attached only to the private Docker bridge network `cinevault_internal` and are **never** published to the host or internet.
-- **No wildcard CORS (`*`)** in production (`CORS_ALLOWED_ORIGINS` is blank by default for native Android).
-- **`GET /api/playback/sources/*` requires a valid Firebase ID token** (`Authorization: Bearer <token>`) and is rate-limited per client.
-- Public catalogue & availability endpoints (`/health`, `/api/playback/health`, `/api/playback/providers`, `/api/playback/availability/*`, `/api/playback/series/*`, `/api/playback/episodes/*`) remain accessible for browsing and Guest Mode.
-- Ingestion endpoints (`/sync/trigger`, `/sync/pause`, `/sync/cancel`) remain restricted to the verified owner email (`OWNER_EMAIL`), and `/sync/scheduled` requires `X-Scheduler-Secret`.
-- **Firebase Admin service-account JSON** is stored **outside** the Git repository and Docker build contexts at `/etc/cinevault/secrets/firebase-admin.json` (`chmod 600`) and mounted **read-only** into `cinevault-backend` at `/run/secrets/firebase-admin.json`.
-- Temporary stream URLs, bearer tokens, and internal tokens are **never** written to Firestore or Caddy access logs.
+### Security Invariants
+- Application ports **`8080`**, **`8090`**, and **`8000`** are attached only to the private `cinevault_internal` Docker bridge and are **never** published to the host or internet.
+- In Quick Tunnel mode, **zero inbound application ports** need to be opened on EC2 — only outbound HTTPS from `cloudflared` to Cloudflare's edge is used.
+- **Quick Tunnel URLs are temporary and publicly reachable.** Keep `REQUIRE_PLAYBACK_AUTH=true` in `.env` so `GET /api/playback/sources/*` strictly enforces Firebase ID token authentication and per-client rate limiting (`429` + `Retry-After`).
+- Public catalogue/availability checks (`/health`, `/api/playback/health`, `/api/playback/providers`, `/api/playback/availability/*`, `/api/playback/series/*`, `/api/playback/episodes/*`) remain available for browsing and Guest Mode.
+- Ingestion controls (`/sync/trigger`, `/sync/pause`, `/sync/cancel`) remain restricted to `OWNER_EMAIL`, and `/sync/scheduled` requires `X-Scheduler-Secret`.
+- Wildcard CORS (`*`) is disabled; `CORS_ALLOWED_ORIGINS` stays empty for native Android.
+- Firebase Admin credentials live at `/opt/cinevault/backend/secrets/firebase-admin.json` (gitignored and dockerignored) and mount **read-only** into `/run/secrets/firebase-admin.json`.
 
 ---
 
-## 2. AWS Security Group & Ubuntu Firewall (`ufw`)
+## 2. EC2 Firewall & Security Group (Quick Tunnel Mode)
 
-### AWS EC2 Security Group Inbound Rules (`ap-south-1`)
-Allow **only** the following inbound ports on your `m7i-flex.large` instance:
+Because Cloudflare Quick Tunnel opens an **outbound** tunnel from `cinevault-cloudflared`, your AWS Security Group (`ap-south-1`) only needs:
 
-| Type | Port | Source | Reason |
+| Direction | Port | Source / Destination | Purpose |
 | :--- | :---: | :--- | :--- |
-| SSH | `22` | Your IP only (`/32`) | Server administration |
-| HTTP | `80` | `0.0.0.0/0` | Let's Encrypt ACME HTTP-01 challenge + HTTPS redirect |
-| HTTPS | `443` (TCP & UDP) | `0.0.0.0/0` | Caddy HTTPS API endpoint (HTTP/2 & HTTP/3) |
+| Inbound | `22` (TCP) | Your IP only (`/32`) | SSH administration |
+| Outbound | All (or `443` TCP/UDP) | `0.0.0.0/0` | Docker image pulls, Firebase, TMDB/AniList, Quick Tunnel |
 
-**Never** open ports `8080`, `8090`, or `8000` in the AWS Security Group or `ufw`.
+*(Only open inbound `80` and `443` later if you switch to `--profile domain-tls` with Caddy. Never open `8080`, `8090`, or `8000`.)*
 
-### Verify Docker & Configure Host Firewall
-SSH into your Ubuntu 26.04.1 LTS instance and confirm Docker + Compose v2 are working:
+Verify Docker and Compose v2 on your Ubuntu 26.04.1 LTS host (do not reinstall Docker, and do not add swap on this 8 GB RAM host):
 
 ```bash
 docker --version
 docker compose version
 ```
 
-Enable `ufw` for SSH, HTTP, and HTTPS:
+Optional host firewall (`ufw`) for Quick Tunnel mode:
 
 ```bash
 sudo ufw allow 22/tcp
-sudo ufw allow 80/tcp
-sudo ufw allow 443/tcp
-sudo ufw allow 443/udp
 sudo ufw --force enable
 sudo ufw status verbose
 ```
 
-*(With 8 GB RAM on `m7i-flex.large` and zero transcoding, a swapfile is not required for this stack.)*
-
 ---
 
-## 3. DNS Record Setup
+## 3. Clone CineVault & Place Firebase Admin Credentials
 
-Create an **A** record at your DNS provider pointing your API subdomain to your EC2 Elastic IP:
-
-```text
-Type: A
-Host: api.yourdomain.com
-Value: <YOUR_EC2_ELASTIC_IP>
-TTL: 300
-```
-
-Wait until DNS propagates before starting Caddy so Let's Encrypt issuance succeeds on the first try:
-
-```bash
-dig +short api.yourdomain.com
-```
-
----
-
-## 4. Clone CineVault & Place Firebase Admin Credentials Outside Git
-
-### 4.1 Clone the Repository
+### 3.1 Clone the Repository
 ```bash
 sudo mkdir -p /opt/cinevault
 sudo chown -R "$USER:$USER" /opt/cinevault
@@ -96,36 +69,28 @@ git clone https://github.com/Aditya-git4/CineVault.git /opt/cinevault
 cd /opt/cinevault/backend
 ```
 
-### 4.2 Place the Firebase Admin Service Account Key Safely
-1. In **Firebase Console → Project Settings → Service Accounts**, click **Generate new private key** to download the JSON key for your Firebase project.
-2. Upload it from your local machine to your EC2 instance outside the repo:
-
-```bash
-# Run on EC2 first to create the root-owned secrets directory
-sudo mkdir -p /etc/cinevault/secrets
-sudo chmod 700 /etc/cinevault/secrets
-```
-
-```bash
-# Run from your LOCAL workstation (replace key path and EC2 IP)
-scp -i ~/.ssh/your-ec2-key.pem ./firebase-admin-key.json ubuntu@<EC2_IP>:/tmp/firebase-admin.json
-```
-
-```bash
-# Run on EC2 to lock permissions so the container's non-root `node` user (uid 1000) can read it read-only
-sudo mv /tmp/firebase-admin.json /etc/cinevault/secrets/firebase-admin.json
-sudo chown 1000:1000 /etc/cinevault/secrets/firebase-admin.json
-sudo chmod 400 /etc/cinevault/secrets/firebase-admin.json
-ls -la /etc/cinevault/secrets/firebase-admin.json
-```
-
-> **Note:** Because `cinevault-backend` runs as the non-root `node` user (`uid 1000`) inside `node:26-slim`, `chown 1000:1000` + `chmod 400` ensures the backend can read `/run/secrets/firebase-admin.json` while keeping the file unreadable by other host users and strictly outside `/opt/cinevault`.
+### 3.2 Place the Firebase Admin Service Account Key (Read-Only Mount)
+1. In **Firebase Console → Project Settings → Service Accounts**, click **Generate new private key** to download the JSON key.
+2. Create the gitignored/dockerignored secrets folder on EC2:
+   ```bash
+   mkdir -p /opt/cinevault/backend/secrets
+   chmod 700 /opt/cinevault/backend/secrets
+   ```
+3. Upload the JSON file from your local workstation:
+   ```bash
+   scp -i ~/.ssh/your-ec2-key.pem ./firebase-admin-key.json ubuntu@<EC2_IP>:/tmp/firebase-admin.json
+   ```
+4. Move and lock permissions on EC2 so the non-root `node` user (`uid 1000`) inside `cinevault-backend` can read it read-only:
+   ```bash
+   sudo mv /tmp/firebase-admin.json /opt/cinevault/backend/secrets/firebase-admin.json
+   sudo chown 1000:1000 /opt/cinevault/backend/secrets/firebase-admin.json
+   sudo chmod 400 /opt/cinevault/backend/secrets/firebase-admin.json
+   ls -la /opt/cinevault/backend/secrets/firebase-admin.json
+   ```
 
 ---
 
-## 5. Configure `/opt/cinevault/backend/.env`
-
-Copy the environment template and lock its permissions:
+## 4. Configure `/opt/cinevault/backend/.env`
 
 ```bash
 cd /opt/cinevault/backend
@@ -133,174 +98,171 @@ cp .env.ec2.example .env
 chmod 600 .env
 ```
 
-Generate strong random secrets for `SCHEDULER_SECRET` and (if enabling the Rust TUI provider) `TUI_PROVIDER_INTERNAL_TOKEN`:
-
+Generate strong secrets:
 ```bash
 echo "SCHEDULER_SECRET=$(openssl rand -hex 32)"
 echo "TUI_PROVIDER_INTERNAL_TOKEN=$(openssl rand -hex 32)"
 ```
 
-Edit `/opt/cinevault/backend/.env` (`nano .env`) and fill in your real values:
-
-- **Required core values:**
-  - `CINEVAULT_DOMAIN=api.yourdomain.com`
-  - `CINEVAULT_TLS_EMAIL=you@yourdomain.com`
+Edit `/opt/cinevault/backend/.env` (`nano .env`):
+- Leave `CINEVAULT_DOMAIN=` and `CINEVAULT_TLS_EMAIL=` **blank** for Quick Tunnel mode.
+- Set your real Firebase & metadata values:
   - `FIREBASE_PROJECT_ID=<your-firebase-project-id>`
   - `FIRESTORE_DATABASE_ID=ai-studio-android-cinevaul-6c62e230-52e4-4a36-adad-a37e165a878c`
-  - `FIREBASE_SA_HOST_PATH=/etc/cinevault/secrets/firebase-admin.json`
+  - `FIREBASE_SA_HOST_PATH=/opt/cinevault/backend/secrets/firebase-admin.json`
   - `GOOGLE_APPLICATION_CREDENTIALS=/run/secrets/firebase-admin.json`
   - `OWNER_EMAIL=jaiswaladitya880@gmail.com`
   - `SCHEDULER_SECRET=<64-char hex>`
-  - `TMDB_READ_TOKEN=<your-tmdb-v4-token>` (or `TMDB_API_KEY`)
-- **Keep production security enabled:**
-  - `REQUIRE_PLAYBACK_AUTH=true`
-  - `CORS_ALLOWED_ORIGINS=` (empty for native Android)
+  - `TMDB_READ_TOKEN=<your-tmdb-v4-read-token>` (or `TMDB_API_KEY`)
+- Keep `REQUIRE_PLAYBACK_AUTH=true` and `CORS_ALLOWED_ORIGINS=` (empty).
+- Leave `MOVIEBOX_BASE_URL=` blank until Step 6.1 is running.
 
 ---
 
-## 6. Deploying Playback Upstreams (Clear Separation)
+## 5. Initial Deployment Workflow — Cloudflare Quick Tunnel
 
-### 6.1 Option A — Core CineVault Node Coordinator Only (Recommended First Boot)
-Start **only** `caddy` + `cinevault-backend` first to confirm HTTPS, Firebase Admin connectivity, and `/health` before adding optional upstreams. Leave `MOVIEBOX_BASE_URL=` blank until Step 6.2 is cloned and running.
+Validate the Compose configuration first (confirming zero errors without `CINEVAULT_DOMAIN`):
 
 ```bash
 cd /opt/cinevault/backend
 docker compose -f docker-compose.ec2.yml config --quiet
-docker compose -f docker-compose.ec2.yml up -d --build
+docker compose -f docker-compose.ec2.yml --profile quick-tunnel config --quiet
 ```
 
-### 6.2 Option B — Add the Dedicated MovieBox FastAPI Upstream (`moviebox-api:8000`)
-CineVault's Node coordinator does **not** bundle the third-party MovieBox server code. To run `solo12345689/moviebox-internal-api` on the private `cinevault_internal` network:
+Build and start `cinevault-backend` + `cloudflared` (Caddy will **not** start):
 
-1. Clone the upstream repository separately on EC2:
+```bash
+docker compose -f docker-compose.ec2.yml --profile quick-tunnel up -d --build
+```
+
+### 5.1 Retrieve the Generated Quick Tunnel HTTPS URL
+Inspect `cloudflared` logs to get your temporary `trycloudflare.com` HTTPS URL:
+
+```bash
+docker compose -f docker-compose.ec2.yml --profile quick-tunnel logs -f cloudflared
+```
+
+Or extract the URL directly:
+
+```bash
+docker compose -f docker-compose.ec2.yml --profile quick-tunnel logs cloudflared \
+  | grep -Eo 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' | tail -n 1
+```
+
+> **Important:** A Cloudflare Quick Tunnel URL changes whenever the `cinevault-cloudflared` container restarts. When it changes, update the Cloud Playback API URL in CineVault's Android **Server** tab.
+
+### 5.2 Verify Security, Firebase Admin & Quick Tunnel HTTPS
+Replace `TUNNEL_URL` with the URL printed above:
+
+```bash
+export TUNNEL_URL="https://<your-generated-subdomain>.trycloudflare.com"
+
+# 1. Verify NO internal ports (8080, 8090, 8000) are bound on the host
+sudo ss -tulpn | grep -E ':(8080|8090|8000)\b' || echo "Confirmed: no internal ports published"
+
+# 2. Verify backend health and Firebase Admin connected status (`firebaseReady: true`, `firebase.mode: "connected"`)
+curl -fsS "$TUNNEL_URL/health" | jq .
+
+# 3. Verify playback health & registered providers (includes moviebox, mxplayer, aniflow, hianime, tui)
+curl -fsS "$TUNNEL_URL/api/playback/health" | jq .
+curl -fsS "$TUNNEL_URL/api/playback/providers" | jq .
+
+# 4. Verify unauthenticated source resolution fails closed with HTTP 401
+curl -i "$TUNNEL_URL/api/playback/sources/tmdb_movie_27205?title=Inception&mediaType=MOVIE"
+
+# 5. Verify wildcard CORS is NOT returned for untrusted origins
+curl -i -H "Origin: https://untrusted.example" "$TUNNEL_URL/health" | grep -i access-control || echo "Confirmed: no wildcard CORS"
+```
+
+### 5.3 Connect the CineVault Android App
+1. Open **CineVault** on Android and sign in with **Google Sign-In** (required for `/api/playback/sources/*` — the app automatically attaches and refreshes your Firebase ID token).
+2. Open the **Server** tab, enter `https://<your-generated-subdomain>.trycloudflare.com` under **Cloud Playback API & Ingestion Worker URL**, and tap **Save & Test Connection**.
+3. Confirm **Backend Reachable** and `firebaseReady: true`.
+
+---
+
+## 6. Optional Playback Providers
+
+### 6.1 MovieBox FastAPI Upstream (`--profile moviebox`, internal port `8000`)
+CineVault's Node coordinator does **not** bundle the third-party MovieBox upstream code. To run `solo12345689/moviebox-internal-api` privately on `cinevault_internal`:
+
+1. Clone the upstream repository on EC2:
    ```bash
    sudo mkdir -p /opt/moviebox-internal-api
    sudo chown -R "$USER:$USER" /opt/moviebox-internal-api
    git clone https://github.com/solo12345689/moviebox-internal-api.git /opt/moviebox-internal-api
    ```
-2. Verify that `/opt/moviebox-internal-api/moviebox_api_server.py` exists (and inspect any upstream `requirements.txt` or runtime changes in that repo).
-3. Update `/opt/cinevault/backend/.env`:
+2. Set in `/opt/cinevault/backend/.env`:
    ```env
    MOVIEBOX_REPO_PATH=/opt/moviebox-internal-api
+   MOVIEBOX_DOCKERFILE_PATH=/opt/cinevault/backend/moviebox-upstream/Dockerfile
    MOVIEBOX_BASE_URL=http://moviebox-api:8000
    ```
-   *(Only set `MOVIEBOX_BASE_URL=http://moviebox-api:8000` once `moviebox-internal-api` is cloned and started via `--profile moviebox`.)*
-4. Validate and start with `--profile moviebox`:
+   *(Only set `MOVIEBOX_BASE_URL=http://moviebox-api:8000` after cloning and enabling `--profile moviebox`.)*
+3. Validate and start alongside Quick Tunnel:
    ```bash
    cd /opt/cinevault/backend
-   docker compose -f docker-compose.ec2.yml --profile moviebox config --quiet
-   docker compose -f docker-compose.ec2.yml --profile moviebox up -d --build
+   docker compose -f docker-compose.ec2.yml --profile quick-tunnel --profile moviebox config --quiet
+   docker compose -f docker-compose.ec2.yml --profile quick-tunnel --profile moviebox up -d --build
    ```
 
-### 6.3 Option C — Add the Optional Headless Rust TUI Provider (`cinevault-tui-provider:8090`)
-The Rust provider is **disabled by default** and requires a non-empty `TUI_PROVIDER_INTERNAL_TOKEN`.
+### 6.2 Optional Headless Rust TUI Provider (`--profile tui`, internal port `8090`)
+Disabled by default. The Rust service **refuses startup** if `TUI_PROVIDER_INTERNAL_TOKEN` is missing or shorter than 16 characters.
 
-1. In `/opt/cinevault/backend/.env`:
+1. Set in `/opt/cinevault/backend/.env`:
    ```env
    TUI_PROVIDER_ENABLED=true
    TUI_PROVIDER_BASE_URL=http://cinevault-tui-provider:8090
-   TUI_PROVIDER_INTERNAL_TOKEN=<64-char hex>
-   # Configure one or more real upstream URLs you control/host:
+   TUI_PROVIDER_INTERNAL_TOKEN=<64-char hex from openssl rand -hex 32>
+   # Configure at least one real upstream endpoint you operate:
    TUI_MOVIEBOX_UPSTREAM_URL=
    TUI_FOURKHDHUB_UPSTREAM_URL=
    TUI_DRAMACHI_UPSTREAM_URL=
    TUI_STREMIO_ADDON_URLS=
    ```
-2. Validate and start with `--profile tui` (or combine `--profile moviebox --profile tui`):
+2. Validate and start:
    ```bash
    cd /opt/cinevault/backend
-   docker compose -f docker-compose.ec2.yml --profile moviebox --profile tui config --quiet
-   docker compose -f docker-compose.ec2.yml --profile moviebox --profile tui up -d --build
+   docker compose -f docker-compose.ec2.yml --profile quick-tunnel --profile tui config --quiet
+   docker compose -f docker-compose.ec2.yml --profile quick-tunnel --profile tui up -d --build
    ```
+   *(Combine `--profile quick-tunnel --profile moviebox --profile tui` to run all three together.)*
 
-### 6.4 Other External Playback Providers
-The following providers are **not** built or deployed by this Compose file and require separately hosted upstream services if you choose to use them:
-- **`MXPLAYER_BASE_URL`** — separately deployed MX Player adapter/upstream returning non-DRM HLS/DASH streams.
-- **`ANIFLOW_BASE_URL`** — separately deployed AniFlow anime HLS upstream.
-- **`HIANIME_BASE_URL`** (with `HIANIME_ENABLED=true`) — separately deployed HiAnime fallback upstream.
-
-Leave any undeployed provider's `*_BASE_URL` blank; CineVault's health monitor marks it unconfigured and never blocks other healthy providers.
+### 6.3 Other External Upstreams (MX Player, AniFlow, HiAnime)
+Not bundled in this repository. Leave `MXPLAYER_BASE_URL`, `ANIFLOW_BASE_URL`, and `HIANIME_BASE_URL` blank unless you host separate upstream services.
 
 ---
 
-## 7. Post-Deployment Verification Commands (Run on EC2)
+## 7. Optional Future Upgrade — Custom Domain with Caddy (`--profile domain-tls`)
 
-### 7.1 Container & Network Verification
-```bash
-cd /opt/cinevault/backend
-docker compose -f docker-compose.ec2.yml ps
-# Confirm ONLY ports 80 and 443 are listening publicly (8080, 8090, 8000 must NOT appear)
-sudo ss -tulpn | grep -E ':(80|443|8080|8090|8000)\b'
-```
-
-### 7.2 HTTPS, Firebase Admin & Provider Checks
-Replace `api.yourdomain.com` with your `CINEVAULT_DOMAIN`:
-
-```bash
-# 1. Core health + Firebase Admin status (`firebaseReady: true`, `firebase.mode: "connected"`)
-curl -fsS https://api.yourdomain.com/health | jq .
-
-# 2. Playback health across all registered providers
-curl -fsS https://api.yourdomain.com/api/playback/health | jq .
-
-# 3. Verify registered providers include moviebox, mxplayer, aniflow, hianime, and tui
-curl -fsS https://api.yourdomain.com/api/playback/providers | jq .
-
-# 4. Verify unauthenticated source resolution is rejected with HTTP 401
-curl -i "https://api.yourdomain.com/api/playback/sources/tmdb_movie_27205?title=Inception&mediaType=MOVIE"
-
-# 5. Verify wildcard CORS is NOT returned for untrusted browser origins
-curl -i -H "Origin: https://untrusted.example" https://api.yourdomain.com/health | grep -i access-control || echo "Confirmed: no wildcard CORS"
-```
-
-### 7.3 Run the Node.js Test Suite Inside the Deployed Container
-```bash
-docker exec cinevault-backend npm test
-```
-
-### 7.4 Android App Connection
-1. Open the **CineVault** Android app and sign in with Google (required for `/api/playback/sources/*`).
-2. Go to the **Server** tab and set **Cloud Playback API & Ingestion Worker URL** to:
-   ```text
-   https://api.yourdomain.com
+Once you purchase a domain and point its DNS `A` record (`api.yourdomain.com`) to your EC2 Elastic IP:
+1. Open inbound ports `80` (TCP) and `443` (TCP + UDP) in your AWS Security Group and `ufw`.
+2. Set `CINEVAULT_DOMAIN=api.yourdomain.com` and `CINEVAULT_TLS_EMAIL=you@yourdomain.com` in `/opt/cinevault/backend/.env`.
+3. Stop Quick Tunnel and start Caddy:
+   ```bash
+   cd /opt/cinevault/backend
+   docker compose -f docker-compose.ec2.yml --profile quick-tunnel down
+   docker compose -f docker-compose.ec2.yml --profile domain-tls up -d --build
    ```
-3. Tap **Save & Test Connection** — verify **Backend Reachable**, Firebase Ready, and active upstream providers.
-4. Open a title Detail screen, confirm Watch Now availability, and test actual **Media3** playback with a real upstream provider deployed.
 
 ---
 
-## 8. Operations: Logs, Updates, Rollback & Backups
+## 8. Operations: Updates, Logs & Rollback
 
-### Inspect Logs
 ```bash
-cd /opt/cinevault/backend
-docker compose -f docker-compose.ec2.yml logs -f --tail=100 cinevault-backend caddy
-# If optional profiles are active:
-docker compose -f docker-compose.ec2.yml --profile moviebox --profile tui logs -f --tail=100
-```
-
-### Zero-Downtime Update
-```bash
+# Pull updates from GitHub main and rebuild
 cd /opt/cinevault
-git fetch origin main
-git checkout main
-git pull --ff-only origin main
+git fetch origin main && git pull --ff-only origin main
 cd /opt/cinevault/backend
-docker compose -f docker-compose.ec2.yml config --quiet
-docker compose -f docker-compose.ec2.yml up -d --build
-```
-*(Add `--profile moviebox` and/or `--profile tui` if those profiles are enabled on your host.)*
+docker compose -f docker-compose.ec2.yml --profile quick-tunnel up -d --build
 
-### Rollback to Previous Commit
-```bash
+# Tail logs
+docker compose -f docker-compose.ec2.yml --profile quick-tunnel logs -f --tail=100
+
+# Rollback to a previous commit
 cd /opt/cinevault
 git log --oneline -n 5
-git checkout <PREVIOUS_COMMIT_SHA>
+git checkout <PREVIOUS_SHA>
 cd /opt/cinevault/backend
-docker compose -f docker-compose.ec2.yml up -d --build
+docker compose -f docker-compose.ec2.yml --profile quick-tunnel up -d --build
 ```
-
-### Persistent Data & Backups
-- **Firestore Catalogue & User Data:** Stored in Google Cloud / Firebase Firestore — configure scheduled Firestore exports in Google Cloud Console.
-- **Caddy Certificates & Config:** Stored in Docker volumes `caddy_data` and `caddy_config`.
-- **Host Secrets:** Keep an encrypted offline backup of `/etc/cinevault/secrets/firebase-admin.json` and `/opt/cinevault/backend/.env` — never commit either file to Git.

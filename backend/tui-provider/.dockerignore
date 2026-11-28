@@ -1,8 +1,19 @@
-target/
+# Exclude secrets, local environment files, Rust target artifacts, git metadata, logs, and temp files
+.git
+.gitignore
 .env
 .env.*
 secrets/
 *firebase-admin*.json
+*firebase-adminsdk*.json
 *service-account*.json
+*service_account*.json
 *.pem
 *.key
+target/
+logs/
+*.log
+tmp/
+*.tmp
+*.swp
+.DS_Store
