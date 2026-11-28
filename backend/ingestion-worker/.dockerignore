@@ -1,0 +1,11 @@
+node_modules
+.env
+.env.*
+!.env.example
+secrets/
+*firebase-admin*.json
+*service-account*.json
+*.pem
+*.key
+tests/
+*.test.mjs

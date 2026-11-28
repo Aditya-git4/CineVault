@@ -59,15 +59,21 @@ struct PlaybackParams {
 }
 
 /// Constant-time authentication middleware for internal Node.js <-> Rust communication.
-/// Enforces `X-Internal-Token` or `Authorization: Bearer <token>` whenever
-/// `TUI_PROVIDER_INTERNAL_TOKEN` is configured.
+/// Enforces `X-Internal-Token` or `Authorization: Bearer <token>` on ALL `/api/tui/*` endpoints.
+/// Fails closed with 503 if `TUI_PROVIDER_INTERNAL_TOKEN` is unset.
 async fn verify_internal_auth(
     State(state): State<AppState>,
     req: Request,
     next: Next,
 ) -> Response {
     let Some(expected) = state.internal_token.as_deref() else {
-        return next.run(req).await;
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "error": "TUI_PROVIDER_INTERNAL_TOKEN is not configured; internal provider API is locked."
+            })),
+        )
+            .into_response();
     };
 
     let provided = extract_token(req.headers());

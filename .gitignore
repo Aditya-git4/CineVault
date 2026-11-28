@@ -15,5 +15,14 @@
 .cxx
 local.properties
 .env
+**/.env
+!**/.env.example
+!**/.env.ec2.example
+**/secrets/
+*firebase-admin*.json
+*service-account*.json
+*.pem
+*.key
 debug.keystore
 *-debug.log
+

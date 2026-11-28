@@ -1,13 +1,15 @@
-# CineVault Production Stack for Amazon EC2 (Ubuntu 24.04 LTS, AMD64)
+# CineVault Production Stack for Amazon EC2 m7i-flex.large
+# Target host: Ubuntu 26.04.1 LTS (AMD64, 2 vCPU, 8 GB RAM, 20 GB gp3, ap-south-1)
 #
-# Security & Architecture Notes:
+# Security & Architecture Invariants:
 # - ONLY `caddy` binds public ports 80 and 443.
-# - `cinevault-backend` (Node.js port 8080, matching server.mjs & Dockerfile) and
-#   `cinevault-tui-provider` (optional Rust port 8090) are NEVER publicly exposed.
-# - `cinevault-tui-provider` is placed behind the optional `tui` profile so it is
-#   never started unless explicitly requested (`docker compose --profile tui up -d`).
-# - No video transcoding runs on EC2; Media3 streams directly from upstream CDNs.
-# - Memory limits protect a provisional t3.small (2 GB RAM) instance from OOM kills.
+# - Internal ports 8080 (cinevault-backend), 8090 (cinevault-tui-provider), and
+#   8000 (moviebox-api) are NEVER published to the host or public internet.
+# - Firebase Admin service-account JSON is mounted read-only from outside the repo
+#   and Docker build context (`${FIREBASE_SA_HOST_PATH}`).
+# - Optional services (`tui`, `moviebox`) use Docker Compose profiles so they only
+#   start when explicitly enabled and their upstream code/config is present.
+# - Zero video transcoding runs on EC2; Android Media3 streams directly from CDNs.
 
 x-logging: &default-logging
   driver: json-file
@@ -37,7 +39,7 @@ services:
         condition: service_healthy
     networks:
       - cinevault_internal
-    mem_limit: 128m
+    mem_limit: 256m
     logging: *default-logging
 
   cinevault-backend:
@@ -47,7 +49,7 @@ services:
     container_name: cinevault-backend
     restart: unless-stopped
     # Port 8080 comes from backend/ingestion-worker/server.mjs & Dockerfile.
-    # Exposed ONLY to the private Docker bridge network — NOT published to the host.
+    # Exposed ONLY on private `cinevault_internal` bridge — NEVER publicly published.
     expose:
       - "8080"
     env_file:
@@ -55,12 +57,15 @@ services:
     environment:
       - NODE_ENV=production
       - HOST=0.0.0.0
-      - PORT=8080
+      - PORT=${PORT:-8080}
+      - FIREBASE_PROJECT_ID=${FIREBASE_PROJECT_ID:-}
+      - FIRESTORE_DATABASE_ID=${FIRESTORE_DATABASE_ID:-ai-studio-android-cinevaul-6c62e230-52e4-4a36-adad-a37e165a878c}
+      - GOOGLE_APPLICATION_CREDENTIALS=/run/secrets/firebase-admin.json
     volumes:
       - cinevault_logs:/var/log/cinevault
-      # Optional: mount a read-only Firebase Admin service account JSON if enabling
-      # server-side Firestore catalogue ingestion & ID caching (keep file chmod 600 on host).
-      # - ./secrets/firebase-admin.json:/run/secrets/firebase-admin.json:ro
+      # Read-only host mount kept OUTSIDE GitHub repo and Docker build contexts.
+      # Create `/etc/cinevault/secrets/firebase-admin.json` (`chmod 600`) on EC2 before starting.
+      - ${FIREBASE_SA_HOST_PATH:-/etc/cinevault/secrets/firebase-admin.json}:/run/secrets/firebase-admin.json:ro
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 30s
@@ -69,11 +74,11 @@ services:
       retries: 3
     networks:
       - cinevault_internal
-    mem_limit: 512m
+    mem_limit: 1g
     logging: *default-logging
 
-  # Optional headless Rust provider derived from MovieBox-Tui's Provider/ReleaseProvider architecture.
-  # Disabled by default; start only with: docker compose -f docker-compose.ec2.yml --profile tui up -d --build
+  # Optional headless Rust provider derived from MovieBox-Tui's Provider/ReleaseProvider traits.
+  # Start ONLY with: docker compose -f docker-compose.ec2.yml --profile tui up -d --build
   cinevault-tui-provider:
     profiles: ["tui"]
     build:
@@ -81,7 +86,7 @@ services:
       dockerfile: Dockerfile
     container_name: cinevault-tui-provider
     restart: unless-stopped
-    # Internal-only port 8090 — NEVER published to public internet.
+    # Internal-only port 8090 — NEVER publicly exposed.
     expose:
       - "8090"
     env_file:
@@ -89,6 +94,7 @@ services:
     environment:
       - TUI_HOST=0.0.0.0
       - TUI_PORT=8090
+      - TUI_PROVIDER_INTERNAL_TOKEN=${TUI_PROVIDER_INTERNAL_TOKEN:?Set TUI_PROVIDER_INTERNAL_TOKEN in .env when enabling tui profile}
       - RUST_LOG=${TUI_RUST_LOG:-info}
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8090/healthz"]
@@ -98,23 +104,36 @@ services:
       retries: 3
     networks:
       - cinevault_internal
-    mem_limit: 256m
+    mem_limit: 512m
     logging: *default-logging
 
-  # Optional self-hosted MovieBox FastAPI service (only if you choose to co-locate it on EC2).
-  # Keep strictly internal on `cinevault_internal` and set MOVIEBOX_BASE_URL=http://moviebox-api:8000 in .env.
-  # Uncomment and point build context/image to your self-hosted moviebox-internal-api repo if needed:
-  # moviebox-api:
-  #   profiles: ["moviebox"]
-  #   image: your-registry/moviebox-internal-api:latest
-  #   container_name: cinevault-moviebox-api
-  #   restart: unless-stopped
-  #   expose:
-  #     - "8000"
-  #   networks:
-  #     - cinevault_internal
-  #   mem_limit: 384m
-  #   logging: *default-logging
+  # Optional MovieBox FastAPI upstream (`https://github.com/solo12345689/moviebox-internal-api`).
+  # Distinct from CineVault's Node coordinator. Clone the upstream repo to MOVIEBOX_REPO_PATH
+  # (default `/opt/moviebox-internal-api`), then start with `--profile moviebox` and set
+  # `MOVIEBOX_BASE_URL=http://moviebox-api:8000` in `.env`.
+  moviebox-api:
+    profiles: ["moviebox"]
+    build:
+      context: ${MOVIEBOX_REPO_PATH:-/opt/moviebox-internal-api}
+      dockerfile: ${MOVIEBOX_DOCKERFILE_PATH:-/opt/cinevault/backend/moviebox-upstream/Dockerfile}
+    container_name: cinevault-moviebox-api
+    restart: unless-stopped
+    # Internal-only port 8000 — NEVER publicly exposed.
+    expose:
+      - "8000"
+    environment:
+      - HOST=0.0.0.0
+      - PORT=8000
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/openapi.json"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+    networks:
+      - cinevault_internal
+    mem_limit: 768m
+    logging: *default-logging
 
 networks:
   cinevault_internal:

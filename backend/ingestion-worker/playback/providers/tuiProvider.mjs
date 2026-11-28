@@ -33,13 +33,15 @@ export class TuiProvider {
     this.supportedMediaTypes = ['MOVIE', 'SERIES', 'ANIME'];
     this.baseUrl = String(baseUrl || '').trim().replace(/\/+$/, '');
     this.internalToken = String(internalToken || '').trim();
-    this.enabled = Boolean(enabled) && this.baseUrl.length > 0;
+    this.requestedEnabled = Boolean(enabled);
+    // Security invariant: never send unauthenticated requests to internal Rust provider
+    this.enabled = this.requestedEnabled && this.baseUrl.length > 0 && this.internalToken.length > 0;
     this.timeoutMs = timeoutMs;
     this.fetchImpl = fetchImpl;
   }
 
   get isConfigured() {
-    return this.baseUrl.length > 0;
+    return this.baseUrl.length > 0 && this.internalToken.length > 0;
   }
 
   headers() {
@@ -68,20 +70,31 @@ export class TuiProvider {
   }
 
   async checkHealth() {
-    if (!this.isConfigured) {
+    if (!this.requestedEnabled) {
+      return {
+        healthy: false,
+        configured: this.isConfigured,
+        enabled: false,
+        message: this.baseUrl
+          ? 'Disabled via TUI_PROVIDER_ENABLED=false'
+          : 'TUI_PROVIDER_BASE_URL not set (optional Rust provider disabled)'
+      };
+    }
+    if (!this.baseUrl) {
       return {
         healthy: false,
         configured: false,
         enabled: false,
-        message: 'TUI_PROVIDER_BASE_URL not set (optional Rust provider)'
+        message: 'TUI_PROVIDER_BASE_URL is required (e.g. http://cinevault-tui-provider:8090)'
       };
     }
-    if (!this.enabled) {
+    if (!this.internalToken) {
       return {
         healthy: false,
-        configured: true,
+        configured: false,
         enabled: false,
-        message: 'Disabled via TUI_PROVIDER_ENABLED=false'
+        authRequired: true,
+        message: 'TUI_PROVIDER_INTERNAL_TOKEN is required when TUI_PROVIDER_ENABLED=true'
       };
     }
 

@@ -18,7 +18,7 @@ function startServer(handler) {
 
 test('TuiProvider stays disabled by default when TUI_PROVIDER_ENABLED is false', async () => {
   const provider = new TuiProvider({
-    baseUrl: 'http://127.0.0.1:8090',
+    baseUrl: 'http://cinevault-tui-provider:8090',
     internalToken: 'secret',
     enabled: false
   });
@@ -29,7 +29,47 @@ test('TuiProvider stays disabled by default when TUI_PROVIDER_ENABLED is false',
   assert.match(health.message, /TUI_PROVIDER_ENABLED=false/i);
 });
 
-test('Node.js coordinator communicates with Rust /api/tui/* using X-Internal-Token and deduplicates MovieBox sources', async () => {
+test('TuiProvider refuses activation safely when TUI_PROVIDER_ENABLED=true without TUI_PROVIDER_INTERNAL_TOKEN', async () => {
+  let rustCalls = 0;
+  const mockRust = await startServer((_req, res) => {
+    rustCalls += 1;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ status: 'healthy' }));
+  });
+
+  const backend = await createCineVaultBackend({
+    disableFirebase: true,
+    env: {
+      TUI_PROVIDER_ENABLED: 'true',
+      TUI_PROVIDER_BASE_URL: mockRust.url,
+      TUI_PROVIDER_INTERNAL_TOKEN: ''
+    }
+  });
+  const api = await startServer(backend.handler);
+
+  try {
+    const provRes = await fetch(`${api.url}/api/playback/providers`);
+    assert.equal(provRes.status, 200);
+    const { providers } = await provRes.json();
+    const tuiEntry = providers.find((p) => p.id === 'tui');
+    assert.ok(tuiEntry, '/api/playback/providers must register and return tui provider');
+    assert.equal(tuiEntry.enabled, false, 'TUI provider must fail closed when internal token is missing');
+
+    const healthRes = await fetch(`${api.url}/api/playback/health`);
+    assert.equal(healthRes.status, 200);
+    const health = await healthRes.json();
+    const tuiHealth = health.providers.find((p) => p.id === 'tui');
+    assert.equal(tuiHealth.healthy, false);
+    assert.equal(tuiHealth.authRequired, true);
+    assert.match(tuiHealth.message, /TUI_PROVIDER_INTERNAL_TOKEN/i);
+    assert.equal(rustCalls, 0, 'Must never call Rust service without internal token');
+  } finally {
+    api.server.close();
+    mockRust.server.close();
+  }
+});
+
+test('server.mjs registers TuiProvider, returns it on /api/playback/providers, sends X-Internal-Token, and deduplicates MovieBox', async () => {
   const internalSecret = 'test-internal-secret-99';
   let sawExcludeMovieBox = false;
   let sawValidToken = false;
@@ -138,7 +178,16 @@ test('Node.js coordinator communicates with Rust /api/tui/* using X-Internal-Tok
   const api = await startServer(backend.handler);
 
   try {
-    // 1. Health endpoint probes both MovieBox and optional Rust provider independently
+    // 1. /api/playback/providers returns TUI provider registered in server.mjs
+    const provRes = await fetch(`${api.url}/api/playback/providers`);
+    assert.equal(provRes.status, 200);
+    const { providers } = await provRes.json();
+    const tuiProv = providers.find((p) => p.id === 'tui');
+    assert.ok(tuiProv, '/api/playback/providers must include tui');
+    assert.equal(tuiProv.enabled, true);
+    assert.equal(tuiProv.configured, true);
+
+    // 2. Health endpoint probes both MovieBox and optional Rust provider independently
     const healthRes = await fetch(`${api.url}/api/playback/health`);
     assert.equal(healthRes.status, 200);
     const health = await healthRes.json();
@@ -148,7 +197,7 @@ test('Node.js coordinator communicates with Rust /api/tui/* using X-Internal-Tok
     assert.equal(tuiHealth.healthy, true);
     assert.equal(tuiHealth.subProviders.length, 2);
 
-    // 2. Availability aggregates primary MovieBox + non-duplicate 4KHDHub, dropping duplicate tui:moviebox
+    // 3. Availability aggregates primary MovieBox + non-duplicate 4KHDHub, dropping duplicate tui:moviebox
     const availRes = await fetch(
       `${api.url}/api/playback/availability/tmdb_movie_27205?title=Inception&releaseYear=2010&mediaType=MOVIE`
     );
@@ -202,7 +251,8 @@ test('Failed Rust provider never disrupts MovieBox and is skipped after unhealth
     env: {
       MOVIEBOX_BASE_URL: healthyMovieBox.url,
       TUI_PROVIDER_ENABLED: 'true',
-      TUI_PROVIDER_BASE_URL: failingRust.url
+      TUI_PROVIDER_BASE_URL: failingRust.url,
+      TUI_PROVIDER_INTERNAL_TOKEN: 'fault-isolation-token'
     }
   });
   const api = await startServer(backend.handler);
@@ -213,6 +263,7 @@ test('Failed Rust provider never disrupts MovieBox and is skipped after unhealth
     assert.equal(h.providers.find((p) => p.id === 'moviebox').healthy, true);
     assert.equal(h.providers.find((p) => p.id === 'tui').healthy, false);
     const callsAfterHealth = rustCalls;
+    assert.ok(callsAfterHealth >= 1, 'Health monitor should probe configured Rust service');
 
     // 2. Playback availability skips unhealthy optional Rust provider and succeeds cleanly via MovieBox
     const avail = await (

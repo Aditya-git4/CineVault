@@ -1,7 +1,7 @@
-# CineVault Production Caddyfile for AWS EC2
+# CineVault Production Caddyfile for AWS EC2 m7i-flex.large (Ubuntu 26.04.1 LTS)
 # Automatically obtains and renews Let's Encrypt TLS certificates for {$CINEVAULT_DOMAIN}.
-# Only exposes CineVault's public Node.js backend (`cinevault-backend:8080`).
-# Internal provider services (Rust `cinevault-tui-provider:8090`, MovieBox FastAPI) are NEVER proxied directly.
+# Only proxies public CineVault Node coordinator (`cinevault-backend:8080`).
+# Internal provider services (`cinevault-tui-provider:8090`, `moviebox-api:8000`) are NEVER exposed.
 
 {
 	email {$CINEVAULT_TLS_EMAIL}
@@ -22,7 +22,7 @@
 		-Server
 	}
 
-	# Block accidental external access to internal provider prefix if misrouted
+	# Block accidental external access to internal provider routes
 	@blocked_internal path /api/tui/* /healthz
 	respond @blocked_internal 404
 
@@ -36,12 +36,26 @@
 		}
 	}
 
+	# Scrub auth headers and query tokens from access logs so temporary stream URLs / tokens never leak
 	log {
 		output file /var/log/caddy/access.log {
 			roll_size 10mb
 			roll_keep 5
 			roll_keep_for 168h
 		}
-		format json
+		format filter {
+			wrap json
+			fields {
+				request>headers>Authorization delete
+				request>headers>Cookie delete
+				request>headers>X-Internal-Token delete
+				request>headers>X-Scheduler-Secret delete
+				request>uri query {
+					delete token
+					delete auth
+					delete key
+				}
+			}
+		}
 	}
 }

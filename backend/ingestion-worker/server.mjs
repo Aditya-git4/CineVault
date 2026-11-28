@@ -11,28 +11,111 @@ import { TuiProvider } from './playback/providers/tuiProvider.mjs';
 import { MetadataEnrichmentProvider } from './playback/providers/metadataEnrichmentProvider.mjs';
 import { PlaybackHealthMonitor } from './playback/healthMonitor.mjs';
 import { PlaybackEngine } from './playback/playbackEngine.mjs';
+import { FixedWindowRateLimiter, extractClientKey } from './playback/rateLimiter.mjs';
 import { PLAYBACK_STATUS } from './playback/types.mjs';
 
 const DEFAULT_DATABASE_ID = 'ai-studio-android-cinevaul-6c62e230-52e4-4a36-adad-a37e165a878c';
 
-async function initFirebaseSafe(databaseId) {
+async function initFirebaseSafe({ databaseId, env = process.env }) {
+  const credPath = String(env.GOOGLE_APPLICATION_CREDENTIALS || '').trim();
+  const projectId = String(env.FIREBASE_PROJECT_ID || env.GCLOUD_PROJECT || '').trim();
+  const credentialsConfigured = credPath.length > 0;
+  const credentialsFileFound = credentialsConfigured && fs.existsSync(credPath);
+
+  if (credentialsConfigured && !credentialsFileFound) {
+    const error = `GOOGLE_APPLICATION_CREDENTIALS file not found at ${credPath}`;
+    console.error(`[CineVault] Firebase Admin misconfigured: ${error}`);
+    return {
+      auth: null,
+      db: null,
+      firebaseReady: false,
+      firebaseStatus: {
+        ready: false,
+        mode: 'misconfigured',
+        projectId: projectId || null,
+        databaseId,
+        credentialsConfigured: true,
+        credentialsFileFound: false,
+        error
+      }
+    };
+  }
+
   try {
-    const [{ initializeApp, applicationDefault, getApps }, { getAuth }, { getFirestore }] = await Promise.all([
+    const [{ initializeApp, applicationDefault, cert, getApps }, { getAuth }, { getFirestore }] = await Promise.all([
       import('firebase-admin/app'),
       import('firebase-admin/auth'),
       import('firebase-admin/firestore')
     ]);
-    const app = getApps().length > 0
-      ? getApps()[0]
-      : initializeApp({ credential: applicationDefault() });
+
+    let credential;
+    let resolvedProjectId = projectId;
+    if (credentialsFileFound) {
+      const parsed = JSON.parse(fs.readFileSync(credPath, 'utf8'));
+      if (!parsed.client_email || !parsed.private_key) {
+        throw new Error('Service account JSON missing required client_email or private_key fields');
+      }
+      resolvedProjectId = resolvedProjectId || String(parsed.project_id || '').trim();
+      credential = cert(parsed);
+    } else {
+      credential = applicationDefault();
+    }
+
+    const appConfig = { credential };
+    if (resolvedProjectId) appConfig.projectId = resolvedProjectId;
+
+    const app = getApps().length > 0 ? getApps()[0] : initializeApp(appConfig);
+    const auth = getAuth(app);
+    const db = getFirestore(app, databaseId);
+
+    // Explicitly verify connectivity only if Firestore client supports listCollections;
+    // never silently claim ready if credential initialization failed.
+    let verified = true;
+    let verifyError = null;
+    if (typeof db.listCollections === 'function') {
+      try {
+        await Promise.race([
+          db.listCollections(),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('Firestore connectivity check timed out')), 4000))
+        ]);
+      } catch (pingErr) {
+        verified = false;
+        verifyError = pingErr?.message || 'Firestore connectivity verification failed';
+        console.warn(`[CineVault] Firebase Admin initialized but Firestore connectivity check failed: ${verifyError}`);
+      }
+    }
+
     return {
-      auth: getAuth(app),
-      db: getFirestore(app, databaseId),
-      firebaseReady: true
+      auth,
+      db: verified ? db : null,
+      firebaseReady: verified,
+      firebaseStatus: {
+        ready: verified,
+        mode: verified ? 'connected' : 'error',
+        projectId: resolvedProjectId || null,
+        databaseId,
+        credentialsConfigured,
+        credentialsFileFound,
+        error: verifyError
+      }
     };
   } catch (err) {
-    console.warn(`[CineVault] Firebase Admin unavailable (${err?.message || 'not installed or no credentials'}). Running playback API in stateless mode.`);
-    return { auth: null, db: null, firebaseReady: false };
+    const msg = err?.message || 'Firebase Admin unavailable or missing credentials';
+    console.warn(`[CineVault] Firebase Admin unavailable (${msg}). Running playback API in stateless mode.`);
+    return {
+      auth: null,
+      db: null,
+      firebaseReady: false,
+      firebaseStatus: {
+        ready: false,
+        mode: credentialsConfigured ? 'misconfigured' : 'stateless',
+        projectId: projectId || null,
+        databaseId,
+        credentialsConfigured,
+        credentialsFileFound,
+        error: msg
+      }
+    };
   }
 }
 
@@ -80,18 +163,60 @@ function extractHintsFromQuery(searchParams) {
 export async function createCineVaultBackend(options = {}) {
   const env = options.env || process.env;
   const databaseId = (options.databaseId || env.FIRESTORE_DATABASE_ID || DEFAULT_DATABASE_ID).trim();
+  const projectId = (options.projectId || env.FIREBASE_PROJECT_ID || '').trim();
   const ownerEmail = (options.ownerEmail || env.OWNER_EMAIL || 'jaiswaladitya880@gmail.com').trim().toLowerCase();
   const schedulerSecret = (options.schedulerSecret ?? env.SCHEDULER_SECRET ?? '').trim();
+  const isProduction = String(env.NODE_ENV || '').toLowerCase() === 'production';
+  const requirePlaybackAuth = options.requirePlaybackAuth !== undefined
+    ? Boolean(options.requirePlaybackAuth)
+    : (String(env.REQUIRE_PLAYBACK_AUTH ?? '').toLowerCase() !== 'false');
   const allowedOrigins = new Set(
     String(env.CORS_ALLOWED_ORIGINS || '')
       .split(',')
       .map((s) => s.trim())
-      .filter(Boolean)
+      .filter((origin) => Boolean(origin) && origin !== '*')
   );
 
+  const sourcesRateLimiter = options.sourcesRateLimiter || new FixedWindowRateLimiter({
+    windowMs: Number(env.RATE_LIMIT_WINDOW_MS || 60_000),
+    maxRequests: Number(env.RATE_LIMIT_MAX_REQUESTS || 30)
+  });
+  const availabilityRateLimiter = options.availabilityRateLimiter || new FixedWindowRateLimiter({
+    windowMs: Number(env.RATE_LIMIT_WINDOW_MS || 60_000),
+    maxRequests: Number(env.RATE_LIMIT_AVAILABILITY_MAX_REQUESTS || 60)
+  });
+
   const fb = options.db !== undefined || options.auth !== undefined
-    ? { db: options.db || null, auth: options.auth || null, firebaseReady: Boolean(options.db) }
-    : (options.disableFirebase ? { db: null, auth: null, firebaseReady: false } : await initFirebaseSafe(databaseId));
+    ? {
+        db: options.db || null,
+        auth: options.auth || null,
+        firebaseReady: Boolean(options.db),
+        firebaseStatus: {
+          ready: Boolean(options.db),
+          mode: options.db ? 'connected' : 'stateless',
+          projectId: projectId || null,
+          databaseId,
+          credentialsConfigured: Boolean(options.db || options.auth),
+          credentialsFileFound: Boolean(options.db || options.auth),
+          error: options.db ? null : 'Injected without Firestore instance'
+        }
+      }
+    : (options.disableFirebase
+        ? {
+            db: null,
+            auth: null,
+            firebaseReady: false,
+            firebaseStatus: {
+              ready: false,
+              mode: 'stateless',
+              projectId: projectId || null,
+              databaseId,
+              credentialsConfigured: false,
+              credentialsFileFound: false,
+              error: 'Firebase Admin disabled via options'
+            }
+          }
+        : await initFirebaseSafe({ databaseId, env }));
 
   let ingestor = options.ingestor || null;
   if (!ingestor && fb.db) {
@@ -194,6 +319,8 @@ export async function createCineVaultBackend(options = {}) {
           service: 'cinevault-backend',
           databaseId,
           firebaseReady: fb.firebaseReady,
+          firebase: fb.firebaseStatus,
+          playbackAuthRequired: requirePlaybackAuth,
           upstreamConfigured,
           metadataProviders: {
             TMDB: Boolean((env.TMDB_API_KEY || env.TMDB_READ_TOKEN || '').trim()),
@@ -208,7 +335,7 @@ export async function createCineVaultBackend(options = {}) {
           },
           playbackApi: true,
           activeJob: ingestor?.activeControl || null
-        });
+        }, corsHeaders);
       }
 
       if (req.method === 'GET' && url.pathname === '/api/playback/health') {
@@ -216,6 +343,8 @@ export async function createCineVaultBackend(options = {}) {
         return sendJson(res, 200, {
           backendStatus: 'ok',
           firebaseReady: fb.firebaseReady,
+          firebase: fb.firebaseStatus,
+          playbackAuthRequired: requirePlaybackAuth,
           upstreamConfigured: report.enabledProviderCount > 0,
           metadataProviders: {
             TMDB: Boolean((env.TMDB_API_KEY || env.TMDB_READ_TOKEN || '').trim()),
@@ -224,18 +353,25 @@ export async function createCineVaultBackend(options = {}) {
             STREAMX: Boolean((env.STREAMX_BASE_URL || '').trim())
           },
           ...report
-        });
+        }, corsHeaders);
       }
 
       if (req.method === 'GET' && url.pathname === '/api/playback/providers') {
         return sendJson(res, 200, {
           providers: healthMonitor.getCachedSummary()
-        });
+        }, corsHeaders);
       }
 
       if (req.method === 'GET' && url.pathname.startsWith('/api/playback/availability/')) {
+        const availLimit = availabilityRateLimiter.consume(extractClientKey(req));
+        if (!availLimit.allowed) {
+          return sendJson(res, 429, {
+            error: 'Too many playback availability requests. Please slow down.',
+            retryAfterSec: availLimit.retryAfterSec
+          }, { ...corsHeaders, 'Retry-After': String(availLimit.retryAfterSec) });
+        }
         const mediaId = decodeURIComponent(url.pathname.slice('/api/playback/availability/'.length));
-        if (!mediaId) return sendJson(res, 400, { error: 'mediaId is required.' });
+        if (!mediaId) return sendJson(res, 400, { error: 'mediaId is required.' }, corsHeaders);
         const result = await playbackEngine.checkAvailability({
           mediaId,
           title: url.searchParams.get('title') || '',
@@ -246,12 +382,41 @@ export async function createCineVaultBackend(options = {}) {
           mediaType: url.searchParams.get('mediaType') || 'MOVIE',
           hints: extractHintsFromQuery(url.searchParams)
         });
-        return sendJson(res, 200, result);
+        return sendJson(res, 200, result, corsHeaders);
       }
 
       if (req.method === 'GET' && url.pathname.startsWith('/api/playback/sources/')) {
+        let authenticatedUid = '';
+        if (requirePlaybackAuth) {
+          if (!fb.auth) {
+            if (isProduction || options.requirePlaybackAuth === true) {
+              return sendJson(res, 503, {
+                status: PLAYBACK_STATUS.AUTHENTICATION_REQUIRED,
+                error: 'Firebase Auth is not configured on this server; playback source resolution requires authenticated Firebase Admin.'
+              }, corsHeaders);
+            }
+          } else {
+            const user = await verifyAuthenticatedBearer(req);
+            if (!user) {
+              return sendJson(res, 401, {
+                status: PLAYBACK_STATUS.AUTHENTICATION_REQUIRED,
+                error: 'Valid Firebase ID token is required for playback source resolution.'
+              }, corsHeaders);
+            }
+            authenticatedUid = user.uid || '';
+          }
+        }
+
+        const sourceLimit = sourcesRateLimiter.consume(extractClientKey(req, authenticatedUid));
+        if (!sourceLimit.allowed) {
+          return sendJson(res, 429, {
+            error: 'Too many playback source resolution requests. Please wait before retrying.',
+            retryAfterSec: sourceLimit.retryAfterSec
+          }, { ...corsHeaders, 'Retry-After': String(sourceLimit.retryAfterSec) });
+        }
+
         const mediaId = decodeURIComponent(url.pathname.slice('/api/playback/sources/'.length));
-        if (!mediaId) return sendJson(res, 400, { error: 'mediaId is required.' });
+        if (!mediaId) return sendJson(res, 400, { error: 'mediaId is required.' }, corsHeaders);
         const season = Math.max(0, Number(url.searchParams.get('season') || 0));
         const episode = Math.max(0, Number(url.searchParams.get('episode') || 0));
         const audioPreference = (url.searchParams.get('audio') || 'sub').toLowerCase() === 'dub' ? 'dub' : 'sub';
@@ -278,7 +443,7 @@ export async function createCineVaultBackend(options = {}) {
             : outcome.status === PLAYBACK_STATUS.PROVIDER_UNAVAILABLE
               ? 503
               : 404;
-        return sendJson(res, statusCode, outcome);
+        return sendJson(res, statusCode, outcome, corsHeaders);
       }
 
       const seriesMatch = url.pathname.match(/^\/api\/playback\/series\/([^/]+)\/(seasons|episodes)$/);
@@ -300,7 +465,7 @@ export async function createCineVaultBackend(options = {}) {
               seasonNumber: s.seasonNumber,
               episodeCount: s.episodes?.length || 0
             }))
-          });
+          }, corsHeaders);
         }
         const filteredSeasons = seasonFilter > 0
           ? data.seasons.filter((s) => Number(s.seasonNumber) === seasonFilter)
@@ -309,7 +474,7 @@ export async function createCineVaultBackend(options = {}) {
           mediaId,
           provider: data.provider,
           seasons: filteredSeasons
-        });
+        }, corsHeaders);
       }
 
       if (req.method === 'GET' && url.pathname.startsWith('/api/playback/episodes/')) {
@@ -320,7 +485,7 @@ export async function createCineVaultBackend(options = {}) {
           mediaType,
           hints: extractHintsFromQuery(url.searchParams)
         });
-        return sendJson(res, 200, data);
+        return sendJson(res, 200, data, corsHeaders);
       }
 
       if (req.method === 'GET' && url.pathname.startsWith('/api/metadata/enrich/')) {
@@ -340,18 +505,18 @@ export async function createCineVaultBackend(options = {}) {
           mediaId,
           metadataOnly: true,
           ...enrichment
-        });
+        }, corsHeaders);
       }
 
       if (req.method === 'POST' && url.pathname === '/api/playback/progress') {
         if (!fb.db || !fb.auth) {
-          return sendJson(res, 503, { error: 'Firebase Admin is not configured on this server instance.' });
+          return sendJson(res, 503, { error: 'Firebase Admin is not configured on this server instance.' }, corsHeaders);
         }
         const user = await verifyAuthenticatedBearer(req);
-        if (!user) return sendJson(res, 401, { error: 'Firebase ID token required.' });
+        if (!user) return sendJson(res, 401, { error: 'Firebase ID token required.' }, corsHeaders);
         const body = await readJsonBody(req);
         const safeMediaId = String(body.mediaId || '').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 128);
-        if (!safeMediaId) return sendJson(res, 400, { error: 'mediaId is required.' });
+        if (!safeMediaId) return sendJson(res, 400, { error: 'mediaId is required.' }, corsHeaders);
         const seasonNumber = Math.max(0, Number(body.seasonNumber || 0));
         const episodeNumber = Math.max(0, Number(body.episodeNumber || 0));
         const positionMs = Math.max(0, Number(body.positionMs || 0));
@@ -382,13 +547,13 @@ export async function createCineVaultBackend(options = {}) {
           createdAt,
           updatedAt: now
         }, { merge: true });
-        return sendJson(res, 200, { ok: true, id: docId, completed });
+        return sendJson(res, 200, { ok: true, id: docId, completed }, corsHeaders);
       }
 
       if (req.method === 'POST' && url.pathname === '/sync/trigger') {
-        if (!ingestor) return sendJson(res, 503, { error: 'Ingestion worker unavailable without Firestore credentials.' });
+        if (!ingestor) return sendJson(res, 503, { error: 'Ingestion worker unavailable without Firestore credentials.' }, corsHeaders);
         const owner = await verifyOwnerBearer(req);
-        if (!owner) return sendJson(res, 403, { error: 'Owner Firebase ID token required.' });
+        if (!owner) return sendJson(res, 403, { error: 'Owner Firebase ID token required.' }, corsHeaders);
         const body = await readJsonBody(req);
         const result = await ingestor.runBatch({
           provider: String(body.provider || 'ANILIST').toUpperCase(),
@@ -397,26 +562,26 @@ export async function createCineVaultBackend(options = {}) {
           resume: body.resume !== false,
           triggeredByUid: owner.uid
         });
-        return sendJson(res, 200, result);
+        return sendJson(res, 200, result, corsHeaders);
       }
 
       if (req.method === 'POST' && url.pathname === '/sync/pause') {
-        if (!ingestor) return sendJson(res, 503, { error: 'Ingestion worker unavailable.' });
+        if (!ingestor) return sendJson(res, 503, { error: 'Ingestion worker unavailable.' }, corsHeaders);
         const owner = await verifyOwnerBearer(req);
-        if (!owner) return sendJson(res, 403, { error: 'Owner Firebase ID token required.' });
-        return sendJson(res, 200, { status: 'pausing', control: ingestor.requestPause() });
+        if (!owner) return sendJson(res, 403, { error: 'Owner Firebase ID token required.' }, corsHeaders);
+        return sendJson(res, 200, { status: 'pausing', control: ingestor.requestPause() }, corsHeaders);
       }
 
       if (req.method === 'POST' && url.pathname === '/sync/cancel') {
-        if (!ingestor) return sendJson(res, 503, { error: 'Ingestion worker unavailable.' });
+        if (!ingestor) return sendJson(res, 503, { error: 'Ingestion worker unavailable.' }, corsHeaders);
         const owner = await verifyOwnerBearer(req);
-        if (!owner) return sendJson(res, 403, { error: 'Owner Firebase ID token required.' });
-        return sendJson(res, 200, { status: 'cancelling', control: ingestor.requestCancel() });
+        if (!owner) return sendJson(res, 403, { error: 'Owner Firebase ID token required.' }, corsHeaders);
+        return sendJson(res, 200, { status: 'cancelling', control: ingestor.requestCancel() }, corsHeaders);
       }
 
       if (req.method === 'POST' && url.pathname === '/sync/scheduled') {
-        if (!ingestor) return sendJson(res, 503, { error: 'Ingestion worker unavailable.' });
-        if (!verifySchedulerSecret(req)) return sendJson(res, 403, { error: 'Invalid scheduler secret.' });
+        if (!ingestor) return sendJson(res, 503, { error: 'Ingestion worker unavailable.' }, corsHeaders);
+        if (!verifySchedulerSecret(req)) return sendJson(res, 403, { error: 'Invalid scheduler secret.' }, corsHeaders);
         const body = await readJsonBody(req);
         const pages = Math.max(1, Math.min(10, Number(body.maxPagesPerCategory || 2)));
         const plan = [
@@ -441,10 +606,10 @@ export async function createCineVaultBackend(options = {}) {
             results.push({ ...step, ok: false, error: err.message });
           }
         }
-        return sendJson(res, 200, { results });
+        return sendJson(res, 200, { results }, corsHeaders);
       }
 
-      return sendJson(res, 404, { error: 'Not found' });
+      return sendJson(res, 404, { error: 'Not found' }, corsHeaders);
     } catch (err) {
       return sendJson(res, 500, { error: err?.message || 'Internal server error' });
     }
