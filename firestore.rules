@@ -1,0 +1,536 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: default deny all paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Reusable Security Primitives ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    // Bootstrapped application owner (verified email required to prevent email spoofing) OR trusted /admins/{uid} document
+    function isAdmin() {
+      return isSignedIn() && (
+        (request.auth.token.email_verified == true && request.auth.token.email == 'jaiswaladitya880@gmail.com') ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidMediaType(mediaType) {
+      return mediaType is string && (mediaType == 'MOVIE' || mediaType == 'SERIES' || mediaType == 'ANIME');
+    }
+
+    function isValidProvider(provider) {
+      return provider is string && (provider == 'TMDB' || provider == 'ANILIST' || provider == 'MOVIEBOX');
+    }
+
+    function isValidExternalProvider(provider) {
+      return isValidProvider(provider) ||
+        provider == 'IMDB' ||
+        provider == 'MXPLAYER' ||
+        provider == 'MAL' ||
+        provider == 'ANIFLOW' ||
+        provider == 'HIANIME';
+    }
+
+    function isBoundedStringList(arr, maxItems) {
+      return arr is list && arr.size() <= maxItems && (arr.size() == 0 || arr[0] is string);
+    }
+
+    // --- Catalogue Validation Blueprints ---
+    function isValidMediaRecord(data) {
+      return data.keys().hasAll([
+               'title', 'originalTitle', 'normalizedTitle', 'alternateTitles', 'searchTokens',
+               'overview', 'mediaType', 'category', 'releaseDate', 'releaseYear',
+               'originalLanguage', 'country', 'runtimeMinutes', 'status', 'genres', 'studios',
+               'posterUrl', 'backdropUrl', 'popularity', 'averageRating',
+               'tmdbRating', 'anilistRating', 'movieboxRating',
+               'imdbId', 'tmdbId', 'anilistId', 'movieboxId',
+               'primaryProvider', 'completenessScore', 'createdAt', 'updatedAt', 'lastSyncedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'title', 'originalTitle', 'normalizedTitle', 'alternateTitles', 'searchTokens',
+               'overview', 'mediaType', 'category', 'releaseDate', 'releaseYear',
+               'originalLanguage', 'country', 'runtimeMinutes', 'status', 'genres', 'studios',
+               'posterUrl', 'backdropUrl', 'popularity', 'averageRating',
+               'tmdbRating', 'anilistRating', 'movieboxRating',
+               'imdbId', 'tmdbId', 'anilistId', 'movieboxId',
+               'primaryProvider', 'completenessScore', 'createdAt', 'updatedAt', 'lastSyncedAt'
+             ]) &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 240 &&
+             data.originalTitle is string && data.originalTitle.size() <= 240 &&
+             data.normalizedTitle is string && data.normalizedTitle.size() >= 1 && data.normalizedTitle.size() <= 240 &&
+             isBoundedStringList(data.alternateTitles, 15) &&
+             isBoundedStringList(data.searchTokens, 40) &&
+             data.overview is string && data.overview.size() <= 4000 &&
+             isValidMediaType(data.mediaType) &&
+             data.category is string && data.category.size() >= 1 && data.category.size() <= 40 &&
+             data.releaseDate is string && data.releaseDate.size() <= 32 &&
+             data.releaseYear is int && data.releaseYear >= 0 && data.releaseYear <= 2100 &&
+             data.originalLanguage is string && data.originalLanguage.size() <= 16 &&
+             data.country is string && data.country.size() <= 80 &&
+             data.runtimeMinutes is int && data.runtimeMinutes >= 0 && data.runtimeMinutes <= 10000 &&
+             data.status is string && data.status.size() <= 60 &&
+             isBoundedStringList(data.genres, 12) &&
+             isBoundedStringList(data.studios, 12) &&
+             data.posterUrl is string && data.posterUrl.size() <= 1000 &&
+             data.backdropUrl is string && data.backdropUrl.size() <= 1000 &&
+             data.popularity is number && data.popularity >= 0 &&
+             data.averageRating is number && data.averageRating >= 0 && data.averageRating <= 10 &&
+             data.tmdbRating is number && data.tmdbRating >= 0 && data.tmdbRating <= 10 &&
+             data.anilistRating is number && data.anilistRating >= 0 && data.anilistRating <= 10 &&
+             data.movieboxRating is number && data.movieboxRating >= 0 && data.movieboxRating <= 10 &&
+             data.imdbId is string && data.imdbId.size() <= 32 &&
+             data.tmdbId is string && data.tmdbId.size() <= 32 &&
+             data.anilistId is string && data.anilistId.size() <= 32 &&
+             data.movieboxId is string && data.movieboxId.size() <= 128 &&
+             isValidProvider(data.primaryProvider) &&
+             data.completenessScore is int && data.completenessScore >= 0 && data.completenessScore <= 100 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time &&
+             data.lastSyncedAt is timestamp && data.lastSyncedAt <= request.time;
+    }
+
+    function isValidMediaCredit(data) {
+      return data.keys().hasAll(['name', 'role', 'characterOrJob', 'profileUrl', 'provider', 'orderIndex', 'updatedAt']) &&
+             data.keys().hasOnly(['name', 'role', 'characterOrJob', 'profileUrl', 'provider', 'orderIndex', 'updatedAt']) &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 160 &&
+             data.role is string && data.role in ['CAST', 'CREW', 'CHARACTER', 'STAFF', 'STUDIO'] &&
+             data.characterOrJob is string && data.characterOrJob.size() <= 160 &&
+             data.profileUrl is string && data.profileUrl.size() <= 1000 &&
+             isValidProvider(data.provider) &&
+             data.orderIndex is int && data.orderIndex >= 0 && data.orderIndex <= 500 &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidMediaSeason(data) {
+      return data.keys().hasAll(['seasonNumber', 'title', 'overview', 'posterUrl', 'episodeCount', 'airDate', 'updatedAt']) &&
+             data.keys().hasOnly(['seasonNumber', 'title', 'overview', 'posterUrl', 'episodeCount', 'airDate', 'updatedAt']) &&
+             data.seasonNumber is int && data.seasonNumber >= 0 && data.seasonNumber <= 999 &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+             data.overview is string && data.overview.size() <= 2000 &&
+             data.posterUrl is string && data.posterUrl.size() <= 1000 &&
+             data.episodeCount is int && data.episodeCount >= 0 && data.episodeCount <= 9999 &&
+             data.airDate is string && data.airDate.size() <= 32 &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidMediaEpisode(data) {
+      return data.keys().hasAll(['seasonNumber', 'episodeNumber', 'title', 'overview', 'thumbnailUrl', 'runtimeMinutes', 'airDate', 'updatedAt']) &&
+             data.keys().hasOnly(['seasonNumber', 'episodeNumber', 'title', 'overview', 'thumbnailUrl', 'runtimeMinutes', 'airDate', 'updatedAt']) &&
+             data.seasonNumber is int && data.seasonNumber >= 0 && data.seasonNumber <= 999 &&
+             data.episodeNumber is int && data.episodeNumber >= 0 && data.episodeNumber <= 9999 &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+             data.overview is string && data.overview.size() <= 2000 &&
+             data.thumbnailUrl is string && data.thumbnailUrl.size() <= 1000 &&
+             data.runtimeMinutes is int && data.runtimeMinutes >= 0 && data.runtimeMinutes <= 1000 &&
+             data.airDate is string && data.airDate.size() <= 32 &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidMediaImage(data) {
+      return data.keys().hasAll(['imageType', 'url', 'provider', 'aspectRatio', 'updatedAt']) &&
+             data.keys().hasOnly(['imageType', 'url', 'provider', 'aspectRatio', 'updatedAt']) &&
+             data.imageType is string && data.imageType in ['POSTER', 'BACKDROP', 'LOGO'] &&
+             data.url is string && data.url.size() >= 1 && data.url.size() <= 1000 &&
+             isValidProvider(data.provider) &&
+             data.aspectRatio is number && data.aspectRatio >= 0 && data.aspectRatio <= 10 &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidExternalIdMapping(data) {
+      return data.keys().hasAll(['mediaId', 'provider', 'externalId', 'mediaType', 'updatedAt']) &&
+             data.keys().hasOnly(['mediaId', 'provider', 'externalId', 'mediaType', 'updatedAt']) &&
+             isValidId(data.mediaId) &&
+             isValidExternalProvider(data.provider) &&
+             data.externalId is string && data.externalId.size() >= 1 && data.externalId.size() <= 128 &&
+             isValidMediaType(data.mediaType) &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidGenre(data) {
+      return data.keys().hasAll(['name', 'slug', 'provider', 'updatedAt']) &&
+             data.keys().hasOnly(['name', 'slug', 'provider', 'updatedAt']) &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 60 &&
+             data.slug is string && data.slug.size() >= 1 && data.slug.size() <= 60 &&
+             data.provider is string && data.provider.size() <= 32 &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidIngestionJob(data) {
+      return data.keys().hasAll([
+               'provider', 'category', 'status', 'currentPage', 'maxPages',
+               'processedCount', 'insertedCount', 'updatedCount', 'duplicateCandidateCount',
+               'errorCount', 'lastError', 'triggeredByUid', 'createdAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'provider', 'category', 'status', 'currentPage', 'maxPages',
+               'processedCount', 'insertedCount', 'updatedCount', 'duplicateCandidateCount',
+               'errorCount', 'lastError', 'triggeredByUid', 'createdAt', 'updatedAt'
+             ]) &&
+             isValidProvider(data.provider) &&
+             data.category is string && data.category.size() >= 1 && data.category.size() <= 40 &&
+             data.status is string && data.status in ['QUEUED', 'RUNNING', 'PAUSED', 'COMPLETED', 'FAILED', 'CANCELLED'] &&
+             data.currentPage is int && data.currentPage >= 0 && data.currentPage <= 5000 &&
+             data.maxPages is int && data.maxPages >= 1 && data.maxPages <= 5000 &&
+             data.processedCount is int && data.processedCount >= 0 &&
+             data.insertedCount is int && data.insertedCount >= 0 &&
+             data.updatedCount is int && data.updatedCount >= 0 &&
+             data.duplicateCandidateCount is int && data.duplicateCandidateCount >= 0 &&
+             data.errorCount is int && data.errorCount >= 0 &&
+             data.lastError is string && data.lastError.size() <= 1000 &&
+             data.triggeredByUid is string && data.triggeredByUid.size() >= 1 && data.triggeredByUid.size() <= 128 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidIngestionLog(data) {
+      return data.keys().hasAll(['level', 'message', 'page', 'createdAt']) &&
+             data.keys().hasOnly(['level', 'message', 'page', 'createdAt']) &&
+             data.level is string && data.level in ['INFO', 'WARN', 'ERROR'] &&
+             data.message is string && data.message.size() >= 1 && data.message.size() <= 1000 &&
+             data.page is int && data.page >= 0 && data.page <= 5000 &&
+             data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    function isValidIngestionState(data) {
+      return data.keys().hasAll([
+               'provider', 'category', 'lastCompletedPage', 'totalSynced',
+               'lastStatus', 'lastError', 'lastSyncedAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'provider', 'category', 'lastCompletedPage', 'totalSynced',
+               'lastStatus', 'lastError', 'lastSyncedAt', 'updatedAt'
+             ]) &&
+             isValidProvider(data.provider) &&
+             data.category is string && data.category.size() >= 1 && data.category.size() <= 40 &&
+             data.lastCompletedPage is int && data.lastCompletedPage >= 0 && data.lastCompletedPage <= 5000 &&
+             data.totalSynced is int && data.totalSynced >= 0 &&
+             data.lastStatus is string && data.lastStatus.size() <= 40 &&
+             data.lastError is string && data.lastError.size() <= 1000 &&
+             data.lastSyncedAt is timestamp && data.lastSyncedAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidDuplicateCandidate(data) {
+      return data.keys().hasAll([
+               'existingMediaId', 'existingTitle', 'incomingProvider', 'incomingExternalId',
+               'incomingTitle', 'incomingYear', 'mediaType', 'similarityScore',
+               'status', 'createdAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'existingMediaId', 'existingTitle', 'incomingProvider', 'incomingExternalId',
+               'incomingTitle', 'incomingYear', 'mediaType', 'similarityScore',
+               'status', 'createdAt', 'updatedAt'
+             ]) &&
+             isValidId(data.existingMediaId) &&
+             data.existingTitle is string && data.existingTitle.size() >= 1 && data.existingTitle.size() <= 240 &&
+             isValidProvider(data.incomingProvider) &&
+             data.incomingExternalId is string && data.incomingExternalId.size() >= 1 && data.incomingExternalId.size() <= 128 &&
+             data.incomingTitle is string && data.incomingTitle.size() >= 1 && data.incomingTitle.size() <= 240 &&
+             data.incomingYear is int && data.incomingYear >= 0 && data.incomingYear <= 2100 &&
+             isValidMediaType(data.mediaType) &&
+             data.similarityScore is number && data.similarityScore >= 0 && data.similarityScore <= 1 &&
+             data.status is string && data.status in ['PENDING', 'MERGED', 'DISMISSED'] &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    // --- User Library Validation Blueprints (Preserved + Extended) ---
+    function isValidWatchlistEntry(data, userId) {
+      return data.keys().hasAll([
+               'userId', 'subjectId', 'title', 'posterUrl', 'backdropUrl',
+               'mediaType', 'releaseYear', 'rating', 'createdAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'userId', 'subjectId', 'title', 'posterUrl', 'backdropUrl',
+               'mediaType', 'releaseYear', 'rating', 'createdAt', 'updatedAt'
+             ]) &&
+             data.userId is string && data.userId == userId && data.userId == request.auth.uid &&
+             isValidId(data.subjectId) &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 240 &&
+             data.posterUrl is string && data.posterUrl.size() <= 1000 &&
+             data.backdropUrl is string && data.backdropUrl.size() <= 1000 &&
+             isValidMediaType(data.mediaType) &&
+             data.releaseYear is string && data.releaseYear.size() <= 16 &&
+             data.rating is number && data.rating >= 0 && data.rating <= 10 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidWatchProgressEntry(data, userId) {
+      return data.keys().hasAll([
+               'userId', 'subjectId', 'title', 'posterUrl', 'backdropUrl',
+               'mediaType', 'seasonNumber', 'episodeNumber', 'episodeTitle',
+               'positionMs', 'durationMs', 'completed', 'createdAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'userId', 'subjectId', 'title', 'posterUrl', 'backdropUrl',
+               'mediaType', 'seasonNumber', 'episodeNumber', 'episodeTitle',
+               'positionMs', 'durationMs', 'completed', 'createdAt', 'updatedAt'
+             ]) &&
+             data.userId is string && data.userId == userId && data.userId == request.auth.uid &&
+             isValidId(data.subjectId) &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 240 &&
+             data.posterUrl is string && data.posterUrl.size() <= 1000 &&
+             data.backdropUrl is string && data.backdropUrl.size() <= 1000 &&
+             isValidMediaType(data.mediaType) &&
+             data.seasonNumber is int && data.seasonNumber >= 0 && data.seasonNumber <= 999 &&
+             data.episodeNumber is int && data.episodeNumber >= 0 && data.episodeNumber <= 9999 &&
+             data.episodeTitle is string && data.episodeTitle.size() <= 200 &&
+             data.positionMs is int && data.positionMs >= 0 && data.positionMs <= 864000000 &&
+             data.durationMs is int && data.durationMs >= 0 && data.durationMs <= 864000000 &&
+             data.completed is bool &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidFavoriteEntry(data, userId) {
+      return data.keys().hasAll([
+               'userId', 'mediaId', 'title', 'posterUrl', 'backdropUrl',
+               'mediaType', 'releaseYear', 'rating', 'createdAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'userId', 'mediaId', 'title', 'posterUrl', 'backdropUrl',
+               'mediaType', 'releaseYear', 'rating', 'createdAt', 'updatedAt'
+             ]) &&
+             data.userId is string && data.userId == userId && data.userId == request.auth.uid &&
+             isValidId(data.mediaId) &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 240 &&
+             data.posterUrl is string && data.posterUrl.size() <= 1000 &&
+             data.backdropUrl is string && data.backdropUrl.size() <= 1000 &&
+             isValidMediaType(data.mediaType) &&
+             data.releaseYear is string && data.releaseYear.size() <= 16 &&
+             data.rating is number && data.rating >= 0 && data.rating <= 10 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidUserReview(data, userId) {
+      return data.keys().hasAll([
+               'userId', 'mediaId', 'title', 'posterUrl', 'mediaType',
+               'personalRating', 'note', 'createdAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'userId', 'mediaId', 'title', 'posterUrl', 'mediaType',
+               'personalRating', 'note', 'createdAt', 'updatedAt'
+             ]) &&
+             data.userId is string && data.userId == userId && data.userId == request.auth.uid &&
+             isValidId(data.mediaId) &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 240 &&
+             data.posterUrl is string && data.posterUrl.size() <= 1000 &&
+             isValidMediaType(data.mediaType) &&
+             data.personalRating is number && data.personalRating >= 1 && data.personalRating <= 10 &&
+             data.note is string && data.note.size() <= 1000 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    // --- Centralized Public Catalogue Rules (Public Read-Only for Guests & Users, Owner/Admin Write) ---
+    match /media/{mediaId} {
+      allow list: if true;
+      allow get: if isValidId(mediaId);
+      allow create: if isAdmin() && isValidId(mediaId) && isValidMediaRecord(incoming());
+      allow update: if isAdmin() &&
+                       isValidId(mediaId) &&
+                       isValidMediaRecord(incoming()) &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'title', 'originalTitle', 'normalizedTitle', 'alternateTitles', 'searchTokens',
+                         'overview', 'mediaType', 'category', 'releaseDate', 'releaseYear',
+                         'originalLanguage', 'country', 'runtimeMinutes', 'status', 'genres', 'studios',
+                         'posterUrl', 'backdropUrl', 'popularity', 'averageRating',
+                         'tmdbRating', 'anilistRating', 'movieboxRating',
+                         'imdbId', 'tmdbId', 'anilistId', 'movieboxId',
+                         'primaryProvider', 'completenessScore', 'updatedAt', 'lastSyncedAt'
+                       ]);
+      allow delete: if isAdmin() && isValidId(mediaId);
+
+      match /credits/{creditId} {
+        allow list: if true;
+        allow get: if isValidId(creditId);
+        allow create, update: if isAdmin() && isValidId(creditId) && isValidMediaCredit(incoming());
+        allow delete: if isAdmin() && isValidId(creditId);
+      }
+
+      match /seasons/{seasonId} {
+        allow list: if true;
+        allow get: if isValidId(seasonId);
+        allow create, update: if isAdmin() && isValidId(seasonId) && isValidMediaSeason(incoming());
+        allow delete: if isAdmin() && isValidId(seasonId);
+      }
+
+      match /episodes/{episodeId} {
+        allow list: if true;
+        allow get: if isValidId(episodeId);
+        allow create, update: if isAdmin() && isValidId(episodeId) && isValidMediaEpisode(incoming());
+        allow delete: if isAdmin() && isValidId(episodeId);
+      }
+
+      match /images/{imageId} {
+        allow list: if true;
+        allow get: if isValidId(imageId);
+        allow create, update: if isAdmin() && isValidId(imageId) && isValidMediaImage(incoming());
+        allow delete: if isAdmin() && isValidId(imageId);
+      }
+    }
+
+    match /external_ids/{lookupKey} {
+      allow list: if true;
+      allow get: if isValidId(lookupKey);
+      allow create, update: if isAdmin() && isValidId(lookupKey) && isValidExternalIdMapping(incoming());
+      allow delete: if isAdmin() && isValidId(lookupKey);
+    }
+
+    match /genres/{genreId} {
+      allow list: if true;
+      allow get: if isValidId(genreId);
+      allow create, update: if isAdmin() && isValidId(genreId) && isValidGenre(incoming());
+      allow delete: if isAdmin() && isValidId(genreId);
+    }
+
+    // --- Owner-Only Ingestion & Duplicate Monitoring Rules ---
+    match /ingestion_jobs/{jobId} {
+      allow list: if isAdmin();
+      allow get, delete: if isAdmin() && isValidId(jobId);
+      allow create: if isAdmin() && isValidId(jobId) && isValidIngestionJob(incoming());
+      allow update: if isAdmin() &&
+                       isValidId(jobId) &&
+                       isValidIngestionJob(incoming()) &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().triggeredByUid == existing().triggeredByUid &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'status', 'currentPage', 'maxPages', 'processedCount',
+                         'insertedCount', 'updatedCount', 'duplicateCandidateCount',
+                         'errorCount', 'lastError', 'updatedAt'
+                       ]);
+
+      match /logs/{logId} {
+        allow list: if isAdmin();
+        allow get, delete: if isAdmin() && isValidId(logId);
+        allow create: if isAdmin() && isValidId(logId) && isValidIngestionLog(incoming());
+      }
+    }
+
+    match /ingestion_state/{stateId} {
+      allow list: if isAdmin();
+      allow get, delete: if isAdmin() && isValidId(stateId);
+      allow create, update: if isAdmin() && isValidId(stateId) && isValidIngestionState(incoming());
+    }
+
+    match /duplicate_candidates/{candidateId} {
+      allow list: if isAdmin();
+      allow get, delete: if isAdmin() && isValidId(candidateId);
+      allow create: if isAdmin() && isValidId(candidateId) && isValidDuplicateCandidate(incoming());
+      allow update: if isAdmin() &&
+                       isValidId(candidateId) &&
+                       isValidDuplicateCandidate(incoming()) &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+    }
+
+    // --- Per-User Private Collections (Preserved + Extended) ---
+    match /users/{userId}/watchlist/{subjectId} {
+      allow list: if isOwner(userId);
+      allow get, delete: if isOwner(userId) && isValidId(subjectId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(subjectId) &&
+                       incoming().subjectId == subjectId &&
+                       isValidWatchlistEntry(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+                       isValidId(subjectId) &&
+                       isValidWatchlistEntry(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().subjectId == existing().subjectId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'title', 'posterUrl', 'backdropUrl', 'mediaType',
+                         'releaseYear', 'rating', 'updatedAt'
+                       ]);
+    }
+
+    match /users/{userId}/watchProgress/{progressId} {
+      allow list: if isOwner(userId);
+      allow get, delete: if isOwner(userId) && isValidId(progressId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(progressId) &&
+                       isValidWatchProgressEntry(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+                       isValidId(progressId) &&
+                       isValidWatchProgressEntry(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().subjectId == existing().subjectId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'title', 'posterUrl', 'backdropUrl', 'mediaType',
+                         'seasonNumber', 'episodeNumber', 'episodeTitle',
+                         'positionMs', 'durationMs', 'completed', 'updatedAt'
+                       ]);
+    }
+
+    match /users/{userId}/favorites/{mediaId} {
+      allow list: if isOwner(userId);
+      allow get, delete: if isOwner(userId) && isValidId(mediaId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(mediaId) &&
+                       incoming().mediaId == mediaId &&
+                       isValidFavoriteEntry(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+                       isValidId(mediaId) &&
+                       isValidFavoriteEntry(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().mediaId == existing().mediaId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'title', 'posterUrl', 'backdropUrl', 'mediaType',
+                         'releaseYear', 'rating', 'updatedAt'
+                       ]);
+    }
+
+    match /users/{userId}/reviews/{mediaId} {
+      allow list: if isOwner(userId);
+      allow get, delete: if isOwner(userId) && isValidId(mediaId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(mediaId) &&
+                       incoming().mediaId == mediaId &&
+                       isValidUserReview(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+                       isValidId(mediaId) &&
+                       isValidUserReview(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().mediaId == existing().mediaId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'title', 'posterUrl', 'mediaType', 'personalRating', 'note', 'updatedAt'
+                       ]);
+    }
+  }
+}

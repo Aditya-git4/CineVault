@@ -1,0 +1,335 @@
+/**
+ * StreamAvailabilityService & PlaybackSourceResolver.
+ *
+ * Orchestrates all independent playback provider adapters behind ONE unified backend engine:
+ * - Unreleased / upcoming detection (`NOT_RELEASED`).
+ * - Universal cross-provider ID resolution via MediaIdMatcher (+ Jikan MAL bridge for anime).
+ * - Fault-isolated multi-provider probing (a failed provider NEVER breaks healthy providers).
+ * - Strict normalization, DRM rejection, and zero fabricated streams.
+ */
+
+import { PLAYBACK_STATUS } from './types.mjs';
+import { isUnreleased } from './mediaIdMatcher.mjs';
+
+export class PlaybackEngine {
+  constructor({
+    providers = [],
+    idMatcher,
+    healthMonitor,
+    metadataEnrichment = null
+  }) {
+    this.providers = providers;
+    this.idMatcher = idMatcher;
+    this.healthMonitor = healthMonitor;
+    this.metadataEnrichment = metadataEnrichment;
+  }
+
+  getEnabledProvidersForType(mediaType) {
+    const type = String(mediaType || 'MOVIE').toUpperCase();
+    return this.providers.filter(
+      (p) => p.enabled && p.isConfigured && p.supportedMediaTypes.includes(type)
+    );
+  }
+
+  async checkAvailability({
+    mediaId,
+    title = '',
+    originalTitle = '',
+    releaseYear = '',
+    releaseDate = '',
+    status = '',
+    mediaType = 'MOVIE',
+    hints = {}
+  }) {
+    const normType = String(mediaType || 'MOVIE').toUpperCase();
+
+    // 1. Unreleased check short-circuits immediately
+    if (isUnreleased({ releaseDate, releaseYear, status })) {
+      const dateLabel = releaseDate || releaseYear || 'TBA';
+      return {
+        mediaId,
+        canonicalMediaId: mediaId,
+        status: PLAYBACK_STATUS.NOT_RELEASED,
+        state: PLAYBACK_STATUS.NOT_RELEASED,
+        releaseDateLabel: dateLabel,
+        sources: [],
+        subtitles: [],
+        providerStatuses: [],
+        message: `Coming Soon — Releases ${dateLabel}`,
+        detailHint: 'This title has not been released yet.'
+      };
+    }
+
+    const activeProviders = this.getEnabledProvidersForType(normType);
+    if (activeProviders.length === 0) {
+      return {
+        mediaId,
+        canonicalMediaId: mediaId,
+        status: PLAYBACK_STATUS.PROVIDER_UNAVAILABLE,
+        state: PLAYBACK_STATUS.PROVIDER_UNAVAILABLE,
+        sources: [],
+        subtitles: [],
+        providerStatuses: [],
+        message: 'No playback provider is currently configured for this media type.',
+        detailHint: 'Configure MOVIEBOX_BASE_URL, MXPLAYER_BASE_URL, or ANIFLOW_BASE_URL on your CineVault backend.'
+      };
+    }
+
+    // 2. Load known cross-provider IDs + optional Jikan MAL ID bridge for anime
+    const knownIds = await this.idMatcher.getKnownExternalIds(mediaId, hints);
+    if (normType === 'ANIME' && !knownIds.malId && this.metadataEnrichment && title) {
+      const bridgedMal = await this.metadataEnrichment.resolveMalIdViaJikan({ title, releaseYear });
+      if (bridgedMal) {
+        knownIds.malId = bridgedMal;
+        await this.idMatcher.saveConfirmedMapping(mediaId, normType, 'MAL', bridgedMal);
+      }
+    }
+
+    const target = {
+      title,
+      originalTitle,
+      releaseYear,
+      releaseDate,
+      mediaType: normType,
+      ...knownIds
+    };
+
+    const probeSeason = normType === 'SERIES' || normType === 'ANIME' ? 1 : 0;
+    const probeEpisode = normType === 'SERIES' || normType === 'ANIME' ? 1 : 0;
+
+    // 3. Probe each enabled provider independently (fault-isolated)
+    const providerStatuses = [];
+    const aggregatedSources = [];
+    const aggregatedSubtitles = [];
+    let winningProvider = null;
+    let winningMovieBoxId = knownIds.movieboxId || '';
+
+    for (const provider of activeProviders) {
+      try {
+        const match = await provider.matchMedia(target, knownIds);
+        if (!match) {
+          providerStatuses.push({
+            provider: provider.id,
+            name: provider.displayName,
+            status: PLAYBACK_STATUS.NO_PROVIDER_MATCH,
+            message: `No unambiguous match on ${provider.displayName}.`
+          });
+          continue;
+        }
+
+        // Persist confirmed stable external ID (never stream URLs)
+        if (match.reason !== 'KNOWN_EXTERNAL_ID' && !String(match.externalId).includes(':')) {
+          await this.idMatcher.saveConfirmedMapping(mediaId, normType, provider.providerCode, match.externalId);
+        }
+        if (provider.providerCode === 'MOVIEBOX') {
+          winningMovieBoxId = match.externalId;
+        }
+
+        const resolved = await provider.resolveSources({
+          externalId: match.externalId,
+          season: probeSeason,
+          episode: probeEpisode
+        });
+
+        providerStatuses.push({
+          provider: provider.id,
+          name: provider.displayName,
+          status: resolved.status,
+          externalId: match.externalId,
+          sourceCount: resolved.sources?.length || 0,
+          message: resolved.message || null
+        });
+
+        if (resolved.status === PLAYBACK_STATUS.AVAILABLE && resolved.sources.length > 0) {
+          if (!winningProvider) winningProvider = provider.displayName;
+          aggregatedSources.push(...resolved.sources);
+          for (const sub of resolved.subtitles || []) {
+            if (!aggregatedSubtitles.some((s) => s.url === sub.url)) {
+              aggregatedSubtitles.push(sub);
+            }
+          }
+        }
+      } catch (err) {
+        providerStatuses.push({
+          provider: provider.id,
+          name: provider.displayName,
+          status: PLAYBACK_STATUS.PROVIDER_UNAVAILABLE,
+          message: err?.message || `${provider.displayName} request failed`
+        });
+      }
+    }
+
+    if (aggregatedSources.length > 0) {
+      const qualities = Array.from(new Set(aggregatedSources.map((s) => s.quality)));
+      const audioLanguages = Array.from(new Set(aggregatedSources.map((s) => s.audioLanguage).filter(Boolean)));
+      const subtitleLanguages = Array.from(new Set(aggregatedSubtitles.map((s) => s.label).filter(Boolean)));
+      return {
+        mediaId,
+        canonicalMediaId: mediaId,
+        status: PLAYBACK_STATUS.AVAILABLE,
+        state: PLAYBACK_STATUS.AVAILABLE,
+        provider: winningProvider,
+        movieboxSubjectId: winningMovieBoxId,
+        bestQualityLabel: qualities[0] || 'Auto',
+        availableQualities: qualities,
+        audioLanguages,
+        subtitleLanguages,
+        sources: aggregatedSources,
+        streams: aggregatedSources, // compatibility alias
+        subtitles: aggregatedSubtitles,
+        providerStatuses,
+        message: `Ready to watch via ${winningProvider}`
+      };
+    }
+
+    // Determine most accurate non-available status across all probed providers
+    const finalStatus = this.pickAggregateFailureStatus(providerStatuses);
+    const firstMsg = providerStatuses.find((p) => p.status === finalStatus)?.message
+      || 'No playable stream is currently available for this title.';
+
+    return {
+      mediaId,
+      canonicalMediaId: mediaId,
+      status: finalStatus,
+      state: finalStatus,
+      movieboxSubjectId: winningMovieBoxId,
+      sources: [],
+      subtitles: [],
+      providerStatuses,
+      message: firstMsg,
+      detailHint: providerStatuses.map((p) => `${p.name}: ${p.status}`).join(' • ')
+    };
+  }
+
+  async resolveSources({
+    mediaId,
+    mediaType = 'MOVIE',
+    season = 0,
+    episode = 0,
+    audioPreference = 'sub',
+    languageId = '',
+    title = '',
+    originalTitle = '',
+    releaseYear = '',
+    hints = {}
+  }) {
+    const normType = String(mediaType || 'MOVIE').toUpperCase();
+    const activeProviders = this.getEnabledProvidersForType(normType);
+    if (activeProviders.length === 0) {
+      return {
+        mediaId,
+        status: PLAYBACK_STATUS.PROVIDER_UNAVAILABLE,
+        state: PLAYBACK_STATUS.PROVIDER_UNAVAILABLE,
+        sources: [],
+        subtitles: [],
+        message: 'No enabled playback providers configured.'
+      };
+    }
+
+    const knownIds = await this.idMatcher.getKnownExternalIds(mediaId, hints);
+    const target = { title, originalTitle, releaseYear, mediaType: normType, ...knownIds };
+
+    const allSources = [];
+    const allSubtitles = [];
+    const providerStatuses = [];
+    let primaryProvider = '';
+
+    for (const provider of activeProviders) {
+      try {
+        const match = await provider.matchMedia(target, knownIds);
+        if (!match) {
+          providerStatuses.push({ provider: provider.id, name: provider.displayName, status: PLAYBACK_STATUS.NO_PROVIDER_MATCH });
+          continue;
+        }
+        const resolved = await provider.resolveSources({
+          externalId: match.externalId,
+          season,
+          episode,
+          audioPreference,
+          languageId
+        });
+        providerStatuses.push({
+          provider: provider.id,
+          name: provider.displayName,
+          status: resolved.status,
+          message: resolved.message || null
+        });
+        if (resolved.status === PLAYBACK_STATUS.AVAILABLE && resolved.sources.length > 0) {
+          if (!primaryProvider) primaryProvider = provider.displayName;
+          allSources.push(...resolved.sources);
+          for (const sub of resolved.subtitles || []) {
+            if (!allSubtitles.some((s) => s.url === sub.url)) allSubtitles.push(sub);
+          }
+        }
+      } catch (err) {
+        providerStatuses.push({
+          provider: provider.id,
+          name: provider.displayName,
+          status: PLAYBACK_STATUS.PROVIDER_UNAVAILABLE,
+          message: err?.message || 'Provider error'
+        });
+      }
+    }
+
+    if (allSources.length > 0) {
+      return {
+        mediaId,
+        status: PLAYBACK_STATUS.AVAILABLE,
+        state: PLAYBACK_STATUS.AVAILABLE,
+        provider: primaryProvider,
+        movieboxSubjectId: knownIds.movieboxId || '',
+        sources: allSources,
+        streams: allSources,
+        subtitles: allSubtitles,
+        providerStatuses,
+        message: null
+      };
+    }
+
+    const finalStatus = this.pickAggregateFailureStatus(providerStatuses);
+    return {
+      mediaId,
+      status: finalStatus,
+      state: finalStatus,
+      sources: [],
+      subtitles: [],
+      providerStatuses,
+      message: providerStatuses.find((p) => p.status === finalStatus)?.message || 'No stream available.'
+    };
+  }
+
+  async getSeriesSeasonsAndEpisodes({ mediaId, mediaType = 'SERIES', hints = {} }) {
+    const knownIds = await this.idMatcher.getKnownExternalIds(mediaId, hints);
+    const activeProviders = this.getEnabledProvidersForType(mediaType);
+    for (const provider of activeProviders) {
+      if (typeof provider.getEpisodes !== 'function') continue;
+      const extId = provider.providerCode === 'MOVIEBOX'
+        ? knownIds.movieboxId
+        : provider.providerCode === 'MXPLAYER'
+          ? knownIds.mxplayerId
+          : provider.providerCode === 'HIANIME'
+            ? knownIds.hianimeId
+            : '';
+      if (!extId) continue;
+      try {
+        const seasons = await provider.getEpisodes(extId);
+        if (seasons.length > 0) {
+          return { mediaId, provider: provider.displayName, seasons };
+        }
+      } catch {
+        // try next provider
+      }
+    }
+    return { mediaId, provider: null, seasons: [] };
+  }
+
+  pickAggregateFailureStatus(providerStatuses) {
+    const statuses = new Set(providerStatuses.map((p) => p.status));
+    if (statuses.has(PLAYBACK_STATUS.DRM_PROTECTED)) return PLAYBACK_STATUS.DRM_PROTECTED;
+    if (statuses.has(PLAYBACK_STATUS.AUTHENTICATION_REQUIRED)) return PLAYBACK_STATUS.AUTHENTICATION_REQUIRED;
+    if (statuses.has(PLAYBACK_STATUS.UNSUPPORTED_FORMAT)) return PLAYBACK_STATUS.UNSUPPORTED_FORMAT;
+    if (statuses.has(PLAYBACK_STATUS.NO_STREAM_FOUND)) return PLAYBACK_STATUS.NO_STREAM_FOUND;
+    if (statuses.has(PLAYBACK_STATUS.NO_PROVIDER_MATCH)) return PLAYBACK_STATUS.NO_PROVIDER_MATCH;
+    return PLAYBACK_STATUS.PROVIDER_UNAVAILABLE;
+  }
+}

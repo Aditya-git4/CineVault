@@ -1,0 +1,366 @@
+{
+  "entities": {
+    "MediaRecord": {
+      "title": "Canonical Media Record",
+      "description": "Centralized normalized metadata for a movie, TV series, anime, or drama deduplicated across external providers.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string" },
+        "originalTitle": { "type": "string" },
+        "normalizedTitle": { "type": "string" },
+        "alternateTitles": { "type": "array" },
+        "searchTokens": { "type": "array" },
+        "overview": { "type": "string" },
+        "mediaType": { "type": "string", "enum": ["MOVIE", "SERIES", "ANIME"] },
+        "category": { "type": "string" },
+        "releaseDate": { "type": "string" },
+        "releaseYear": { "type": "integer" },
+        "originalLanguage": { "type": "string" },
+        "country": { "type": "string" },
+        "runtimeMinutes": { "type": "integer" },
+        "status": { "type": "string" },
+        "genres": { "type": "array" },
+        "studios": { "type": "array" },
+        "posterUrl": { "type": "string" },
+        "backdropUrl": { "type": "string" },
+        "popularity": { "type": "number" },
+        "averageRating": { "type": "number" },
+        "tmdbRating": { "type": "number" },
+        "anilistRating": { "type": "number" },
+        "movieboxRating": { "type": "number" },
+        "imdbId": { "type": "string" },
+        "tmdbId": { "type": "string" },
+        "anilistId": { "type": "string" },
+        "movieboxId": { "type": "string" },
+        "primaryProvider": { "type": "string", "enum": ["TMDB", "ANILIST", "MOVIEBOX"] },
+        "completenessScore": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "lastSyncedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "title", "originalTitle", "normalizedTitle", "alternateTitles", "searchTokens",
+        "overview", "mediaType", "category", "releaseDate", "releaseYear",
+        "originalLanguage", "country", "runtimeMinutes", "status", "genres", "studios",
+        "posterUrl", "backdropUrl", "popularity", "averageRating",
+        "tmdbRating", "anilistRating", "movieboxRating",
+        "imdbId", "tmdbId", "anilistId", "movieboxId",
+        "primaryProvider", "completenessScore", "createdAt", "updatedAt", "lastSyncedAt"
+      ]
+    },
+    "MediaCredit": {
+      "title": "Media Credit",
+      "description": "Normalized cast, crew, anime character, staff, or studio entry stored in a media subcollection.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "role": { "type": "string", "enum": ["CAST", "CREW", "CHARACTER", "STAFF", "STUDIO"] },
+        "characterOrJob": { "type": "string" },
+        "profileUrl": { "type": "string" },
+        "provider": { "type": "string", "enum": ["TMDB", "ANILIST", "MOVIEBOX"] },
+        "orderIndex": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "role", "characterOrJob", "profileUrl", "provider", "orderIndex", "updatedAt"]
+    },
+    "MediaSeason": {
+      "title": "Media Season",
+      "description": "Season metadata stored under a media record to avoid oversized documents.",
+      "type": "object",
+      "properties": {
+        "seasonNumber": { "type": "integer" },
+        "title": { "type": "string" },
+        "overview": { "type": "string" },
+        "posterUrl": { "type": "string" },
+        "episodeCount": { "type": "integer" },
+        "airDate": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["seasonNumber", "title", "overview", "posterUrl", "episodeCount", "airDate", "updatedAt"]
+    },
+    "MediaEpisode": {
+      "title": "Media Episode",
+      "description": "Episode metadata stored in a subcollection under a media record.",
+      "type": "object",
+      "properties": {
+        "seasonNumber": { "type": "integer" },
+        "episodeNumber": { "type": "integer" },
+        "title": { "type": "string" },
+        "overview": { "type": "string" },
+        "thumbnailUrl": { "type": "string" },
+        "runtimeMinutes": { "type": "integer" },
+        "airDate": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["seasonNumber", "episodeNumber", "title", "overview", "thumbnailUrl", "runtimeMinutes", "airDate", "updatedAt"]
+    },
+    "MediaImage": {
+      "title": "Media Image",
+      "description": "Additional artwork asset stored under a media record.",
+      "type": "object",
+      "properties": {
+        "imageType": { "type": "string", "enum": ["POSTER", "BACKDROP", "LOGO"] },
+        "url": { "type": "string" },
+        "provider": { "type": "string", "enum": ["TMDB", "ANILIST", "MOVIEBOX"] },
+        "aspectRatio": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["imageType", "url", "provider", "aspectRatio", "updatedAt"]
+    },
+    "ExternalIdMapping": {
+      "title": "External ID Mapping",
+      "description": "Deterministic lookup mapping a provider external ID to one canonical mediaId.",
+      "type": "object",
+      "properties": {
+        "mediaId": { "type": "string" },
+        "provider": { "type": "string", "enum": ["TMDB", "ANILIST", "MOVIEBOX", "IMDB"] },
+        "externalId": { "type": "string" },
+        "mediaType": { "type": "string", "enum": ["MOVIE", "SERIES", "ANIME"] },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["mediaId", "provider", "externalId", "mediaType", "updatedAt"]
+    },
+    "GenreRecord": {
+      "title": "Genre Record",
+      "description": "Normalized genre dictionary entry.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "slug": { "type": "string" },
+        "provider": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "slug", "provider", "updatedAt"]
+    },
+    "IngestionJob": {
+      "title": "Ingestion Job",
+      "description": "Tracks a resumable catalogue import job across providers.",
+      "type": "object",
+      "properties": {
+        "provider": { "type": "string", "enum": ["TMDB", "ANILIST", "MOVIEBOX"] },
+        "category": { "type": "string" },
+        "status": { "type": "string", "enum": ["QUEUED", "RUNNING", "PAUSED", "COMPLETED", "FAILED", "CANCELLED"] },
+        "currentPage": { "type": "integer" },
+        "maxPages": { "type": "integer" },
+        "processedCount": { "type": "integer" },
+        "insertedCount": { "type": "integer" },
+        "updatedCount": { "type": "integer" },
+        "duplicateCandidateCount": { "type": "integer" },
+        "errorCount": { "type": "integer" },
+        "lastError": { "type": "string" },
+        "triggeredByUid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "provider", "category", "status", "currentPage", "maxPages",
+        "processedCount", "insertedCount", "updatedCount", "duplicateCandidateCount",
+        "errorCount", "lastError", "triggeredByUid", "createdAt", "updatedAt"
+      ]
+    },
+    "IngestionLog": {
+      "title": "Ingestion Log Entry",
+      "description": "Per-job structured diagnostic log entry.",
+      "type": "object",
+      "properties": {
+        "level": { "type": "string", "enum": ["INFO", "WARN", "ERROR"] },
+        "message": { "type": "string" },
+        "page": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["level", "message", "page", "createdAt"]
+    },
+    "IngestionState": {
+      "title": "Ingestion Checkpoint State",
+      "description": "Persistent resumable pagination checkpoint per provider and category.",
+      "type": "object",
+      "properties": {
+        "provider": { "type": "string", "enum": ["TMDB", "ANILIST", "MOVIEBOX"] },
+        "category": { "type": "string" },
+        "lastCompletedPage": { "type": "integer" },
+        "totalSynced": { "type": "integer" },
+        "lastStatus": { "type": "string" },
+        "lastError": { "type": "string" },
+        "lastSyncedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "provider", "category", "lastCompletedPage", "totalSynced",
+        "lastStatus", "lastError", "lastSyncedAt", "updatedAt"
+      ]
+    },
+    "DuplicateCandidate": {
+      "title": "Duplicate Candidate",
+      "description": "Uncertain fuzzy match queued for manual owner review.",
+      "type": "object",
+      "properties": {
+        "existingMediaId": { "type": "string" },
+        "existingTitle": { "type": "string" },
+        "incomingProvider": { "type": "string", "enum": ["TMDB", "ANILIST", "MOVIEBOX"] },
+        "incomingExternalId": { "type": "string" },
+        "incomingTitle": { "type": "string" },
+        "incomingYear": { "type": "integer" },
+        "mediaType": { "type": "string", "enum": ["MOVIE", "SERIES", "ANIME"] },
+        "similarityScore": { "type": "number" },
+        "status": { "type": "string", "enum": ["PENDING", "MERGED", "DISMISSED"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "existingMediaId", "existingTitle", "incomingProvider", "incomingExternalId",
+        "incomingTitle", "incomingYear", "mediaType", "similarityScore",
+        "status", "createdAt", "updatedAt"
+      ]
+    },
+    "WatchlistEntry": {
+      "title": "Watchlist Entry",
+      "description": "Existing per-user watchlist item (preserved for backwards compatibility).",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "subjectId": { "type": "string" },
+        "title": { "type": "string" },
+        "posterUrl": { "type": "string" },
+        "backdropUrl": { "type": "string" },
+        "mediaType": { "type": "string", "enum": ["MOVIE", "SERIES", "ANIME"] },
+        "releaseYear": { "type": "string" },
+        "rating": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId", "subjectId", "title", "posterUrl", "backdropUrl",
+        "mediaType", "releaseYear", "rating", "createdAt", "updatedAt"
+      ]
+    },
+    "WatchProgressEntry": {
+      "title": "Watch Progress Entry",
+      "description": "Existing per-user playback progress checkpoint (preserved for backwards compatibility).",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "subjectId": { "type": "string" },
+        "title": { "type": "string" },
+        "posterUrl": { "type": "string" },
+        "backdropUrl": { "type": "string" },
+        "mediaType": { "type": "string", "enum": ["MOVIE", "SERIES", "ANIME"] },
+        "seasonNumber": { "type": "integer" },
+        "episodeNumber": { "type": "integer" },
+        "episodeTitle": { "type": "string" },
+        "positionMs": { "type": "integer" },
+        "durationMs": { "type": "integer" },
+        "completed": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId", "subjectId", "title", "posterUrl", "backdropUrl",
+        "mediaType", "seasonNumber", "episodeNumber", "episodeTitle",
+        "positionMs", "durationMs", "completed", "createdAt", "updatedAt"
+      ]
+    },
+    "FavoriteEntry": {
+      "title": "User Favorite Entry",
+      "description": "A title marked as favourite by a user.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "mediaId": { "type": "string" },
+        "title": { "type": "string" },
+        "posterUrl": { "type": "string" },
+        "backdropUrl": { "type": "string" },
+        "mediaType": { "type": "string", "enum": ["MOVIE", "SERIES", "ANIME"] },
+        "releaseYear": { "type": "string" },
+        "rating": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId", "mediaId", "title", "posterUrl", "backdropUrl",
+        "mediaType", "releaseYear", "rating", "createdAt", "updatedAt"
+      ]
+    },
+    "UserReviewEntry": {
+      "title": "User Personal Rating & Review",
+      "description": "Personal score (1-10) and optional review note for a media item.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "mediaId": { "type": "string" },
+        "title": { "type": "string" },
+        "posterUrl": { "type": "string" },
+        "mediaType": { "type": "string", "enum": ["MOVIE", "SERIES", "ANIME"] },
+        "personalRating": { "type": "number" },
+        "note": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId", "mediaId", "title", "posterUrl", "mediaType",
+        "personalRating", "note", "createdAt", "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/media/{mediaId}": {
+      "schema": { "$ref": "#/entities/MediaRecord" },
+      "description": "Centralized canonical entertainment catalogue."
+    },
+    "/media/{mediaId}/credits/{creditId}": {
+      "schema": { "$ref": "#/entities/MediaCredit" },
+      "description": "Normalized cast, crew, anime characters, staff, and studios."
+    },
+    "/media/{mediaId}/seasons/{seasonId}": {
+      "schema": { "$ref": "#/entities/MediaSeason" },
+      "description": "Series and anime season metadata."
+    },
+    "/media/{mediaId}/episodes/{episodeId}": {
+      "schema": { "$ref": "#/entities/MediaEpisode" },
+      "description": "Episode metadata for series and anime."
+    },
+    "/media/{mediaId}/images/{imageId}": {
+      "schema": { "$ref": "#/entities/MediaImage" },
+      "description": "Additional posters, backdrops, and logos."
+    },
+    "/external_ids/{lookupKey}": {
+      "schema": { "$ref": "#/entities/ExternalIdMapping" },
+      "description": "Provider external ID to canonical mediaId index."
+    },
+    "/genres/{genreId}": {
+      "schema": { "$ref": "#/entities/GenreRecord" },
+      "description": "Normalized genres."
+    },
+    "/ingestion_jobs/{jobId}": {
+      "schema": { "$ref": "#/entities/IngestionJob" },
+      "description": "Owner-only resumable ingestion jobs."
+    },
+    "/ingestion_jobs/{jobId}/logs/{logId}": {
+      "schema": { "$ref": "#/entities/IngestionLog" },
+      "description": "Structured per-job ingestion logs."
+    },
+    "/ingestion_state/{stateId}": {
+      "schema": { "$ref": "#/entities/IngestionState" },
+      "description": "Owner-only provider pagination checkpoints."
+    },
+    "/duplicate_candidates/{candidateId}": {
+      "schema": { "$ref": "#/entities/DuplicateCandidate" },
+      "description": "Owner-only fuzzy duplicate review queue."
+    },
+    "/users/{userId}/watchlist/{subjectId}": {
+      "schema": { "$ref": "#/entities/WatchlistEntry" },
+      "description": "Per-user personal watchlist."
+    },
+    "/users/{userId}/watchProgress/{progressId}": {
+      "schema": { "$ref": "#/entities/WatchProgressEntry" },
+      "description": "Per-user continue watching progress."
+    },
+    "/users/{userId}/favorites/{mediaId}": {
+      "schema": { "$ref": "#/entities/FavoriteEntry" },
+      "description": "Per-user favourite titles."
+    },
+    "/users/{userId}/reviews/{mediaId}": {
+      "schema": { "$ref": "#/entities/UserReviewEntry" },
+      "description": "Per-user personal ratings and notes."
+    }
+  }
+}

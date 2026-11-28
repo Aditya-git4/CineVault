@@ -1,0 +1,16 @@
+{
+  "name": "cinevault-ingestion-worker",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Resumable multi-provider metadata ingestion worker for CineVault Cloud Firestore catalogue",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test tests/*.test.mjs playback/*.test.mjs"
+  },
+  "dependencies": {
+    "firebase-admin": "^13.0.0"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
