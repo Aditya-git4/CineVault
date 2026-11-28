@@ -1,0 +1,6 @@
+{
+  "name": "CineVault",
+  "description": "Personal dark-cinema movies and series Android client for self-hosted MovieBox FastAPI backends with Media3 playback and Firebase cloud-synced watchlists.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
