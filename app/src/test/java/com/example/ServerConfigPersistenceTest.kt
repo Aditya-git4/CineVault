@@ -36,7 +36,8 @@ class ServerConfigPersistenceTest {
                 authToken = "test-bearer-token",
                 routingMode = StreamRoutingMode.PROXY_MEDIA,
                 endpoints = EndpointPaths(),
-                workerBaseUrl = "https://cinevault-api.example.com/"
+                workerBaseUrl = "https://cinevault-api.example.com/",
+                secondaryWorkerBaseUrl = "https://backup-api.example.com/"
             )
             // Confirm file was actually written to disk, then tear down Session 1 scope (simulate process exit)
             assertTrue("DataStore preferences file must exist on disk", prefsFile.exists())
@@ -53,7 +54,13 @@ class ServerConfigPersistenceTest {
                 val reloaded = restartedRepo.configFlow.first()
 
                 assertTrue(reloaded.isWorkerConfigured)
+                assertTrue(reloaded.isSecondaryWorkerConfigured)
                 assertEquals("https://cinevault-api.example.com", reloaded.normalizedWorkerBaseUrl)
+                assertEquals("https://backup-api.example.com", reloaded.normalizedSecondaryWorkerBaseUrl)
+                assertEquals(
+                    listOf("https://cinevault-api.example.com", "https://backup-api.example.com"),
+                    reloaded.workerCandidateUrls
+                )
                 assertEquals("https://moviebox.example.com", reloaded.normalizedBaseUrl)
                 assertEquals("test-bearer-token", reloaded.authToken)
                 assertEquals(StreamRoutingMode.PROXY_MEDIA, reloaded.routingMode)

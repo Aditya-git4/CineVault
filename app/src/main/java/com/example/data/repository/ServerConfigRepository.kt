@@ -27,6 +27,7 @@ class ServerConfigRepository internal constructor(
         val BASE_URL = stringPreferencesKey("server_base_url")
         val AUTH_TOKEN = stringPreferencesKey("server_auth_token")
         val WORKER_BASE_URL = stringPreferencesKey("worker_base_url")
+        val SECONDARY_WORKER_BASE_URL = stringPreferencesKey("secondary_worker_base_url")
         val ROUTING_MODE = stringPreferencesKey("stream_routing_mode")
         val PREFERRED_QUALITY = stringPreferencesKey("preferred_quality")
         val PREFERRED_SPEED = floatPreferencesKey("preferred_speed")
@@ -53,6 +54,7 @@ class ServerConfigRepository internal constructor(
             baseUrl = prefs[Keys.BASE_URL].orEmpty(),
             authToken = prefs[Keys.AUTH_TOKEN].orEmpty(),
             workerBaseUrl = prefs[Keys.WORKER_BASE_URL].orEmpty(),
+            secondaryWorkerBaseUrl = prefs[Keys.SECONDARY_WORKER_BASE_URL].orEmpty(),
             routingMode = StreamRoutingMode.fromKey(prefs[Keys.ROUTING_MODE]),
             preferredQuality = prefs[Keys.PREFERRED_QUALITY] ?: "AUTO",
             preferredSpeed = prefs[Keys.PREFERRED_SPEED] ?: 1.0f,
@@ -76,13 +78,17 @@ class ServerConfigRepository internal constructor(
         authToken: String,
         routingMode: StreamRoutingMode,
         endpoints: EndpointPaths,
-        workerBaseUrl: String? = null
+        workerBaseUrl: String? = null,
+        secondaryWorkerBaseUrl: String? = null
     ) {
         dataStore.edit { prefs ->
             prefs[Keys.BASE_URL] = baseUrl.trim().trimEnd('/')
             prefs[Keys.AUTH_TOKEN] = authToken.trim()
             if (workerBaseUrl != null) {
                 prefs[Keys.WORKER_BASE_URL] = workerBaseUrl.trim().trimEnd('/')
+            }
+            if (secondaryWorkerBaseUrl != null) {
+                prefs[Keys.SECONDARY_WORKER_BASE_URL] = secondaryWorkerBaseUrl.trim().trimEnd('/')
             }
             prefs[Keys.ROUTING_MODE] = routingMode.key
             prefs[Keys.HOME_PATH] = normalizePath(endpoints.homePath, "/home")

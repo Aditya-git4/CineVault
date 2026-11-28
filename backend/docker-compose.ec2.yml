@@ -1,0 +1,126 @@
+# CineVault Production Stack for Amazon EC2 (Ubuntu 24.04 LTS, AMD64)
+#
+# Security & Architecture Notes:
+# - ONLY `caddy` binds public ports 80 and 443.
+# - `cinevault-backend` (Node.js port 8080, matching server.mjs & Dockerfile) and
+#   `cinevault-tui-provider` (optional Rust port 8090) are NEVER publicly exposed.
+# - `cinevault-tui-provider` is placed behind the optional `tui` profile so it is
+#   never started unless explicitly requested (`docker compose --profile tui up -d`).
+# - No video transcoding runs on EC2; Media3 streams directly from upstream CDNs.
+# - Memory limits protect a provisional t3.small (2 GB RAM) instance from OOM kills.
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+services:
+  caddy:
+    image: caddy:2-alpine
+    container_name: cinevault-caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      - CINEVAULT_DOMAIN=${CINEVAULT_DOMAIN:?Set CINEVAULT_DOMAIN in .env}
+      - CINEVAULT_TLS_EMAIL=${CINEVAULT_TLS_EMAIL:-}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+      - cinevault_logs:/var/log/caddy
+    depends_on:
+      cinevault-backend:
+        condition: service_healthy
+    networks:
+      - cinevault_internal
+    mem_limit: 128m
+    logging: *default-logging
+
+  cinevault-backend:
+    build:
+      context: ./ingestion-worker
+      dockerfile: Dockerfile
+    container_name: cinevault-backend
+    restart: unless-stopped
+    # Port 8080 comes from backend/ingestion-worker/server.mjs & Dockerfile.
+    # Exposed ONLY to the private Docker bridge network — NOT published to the host.
+    expose:
+      - "8080"
+    env_file:
+      - .env
+    environment:
+      - NODE_ENV=production
+      - HOST=0.0.0.0
+      - PORT=8080
+    volumes:
+      - cinevault_logs:/var/log/cinevault
+      # Optional: mount a read-only Firebase Admin service account JSON if enabling
+      # server-side Firestore catalogue ingestion & ID caching (keep file chmod 600 on host).
+      # - ./secrets/firebase-admin.json:/run/secrets/firebase-admin.json:ro
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+    networks:
+      - cinevault_internal
+    mem_limit: 512m
+    logging: *default-logging
+
+  # Optional headless Rust provider derived from MovieBox-Tui's Provider/ReleaseProvider architecture.
+  # Disabled by default; start only with: docker compose -f docker-compose.ec2.yml --profile tui up -d --build
+  cinevault-tui-provider:
+    profiles: ["tui"]
+    build:
+      context: ./tui-provider
+      dockerfile: Dockerfile
+    container_name: cinevault-tui-provider
+    restart: unless-stopped
+    # Internal-only port 8090 — NEVER published to public internet.
+    expose:
+      - "8090"
+    env_file:
+      - .env
+    environment:
+      - TUI_HOST=0.0.0.0
+      - TUI_PORT=8090
+      - RUST_LOG=${TUI_RUST_LOG:-info}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8090/healthz"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+    networks:
+      - cinevault_internal
+    mem_limit: 256m
+    logging: *default-logging
+
+  # Optional self-hosted MovieBox FastAPI service (only if you choose to co-locate it on EC2).
+  # Keep strictly internal on `cinevault_internal` and set MOVIEBOX_BASE_URL=http://moviebox-api:8000 in .env.
+  # Uncomment and point build context/image to your self-hosted moviebox-internal-api repo if needed:
+  # moviebox-api:
+  #   profiles: ["moviebox"]
+  #   image: your-registry/moviebox-internal-api:latest
+  #   container_name: cinevault-moviebox-api
+  #   restart: unless-stopped
+  #   expose:
+  #     - "8000"
+  #   networks:
+  #     - cinevault_internal
+  #   mem_limit: 384m
+  #   logging: *default-logging
+
+networks:
+  cinevault_internal:
+    driver: bridge
+
+volumes:
+  caddy_data:
+  caddy_config:
+  cinevault_logs:

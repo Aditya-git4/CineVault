@@ -208,17 +208,19 @@ class CineVaultViewModel(
     init {
         refreshHomeFeed()
         viewModelScope.launch {
-            var lastCheckedWorkerUrl = ""
+            var lastCheckedPair = ""
             serverConfigRepository.configFlow.collectLatest { cfg ->
                 _providerCapabilities.value = catalogueRepository.getProviderCapabilities()
-                if (cfg.isWorkerConfigured && cfg.normalizedWorkerBaseUrl != lastCheckedWorkerUrl) {
-                    lastCheckedWorkerUrl = cfg.normalizedWorkerBaseUrl
-                    _backendHealth.value = playbackRepository.checkBackendHealth(
-                        workerBaseUrl = cfg.normalizedWorkerBaseUrl,
+                val pairKey = "${cfg.normalizedWorkerBaseUrl}|${cfg.normalizedSecondaryWorkerBaseUrl}"
+                if (cfg.hasAnyCloudBackend && pairKey != lastCheckedPair) {
+                    lastCheckedPair = pairKey
+                    _backendHealth.value = playbackRepository.checkBackendHealthWithFailover(
+                        primaryWorkerUrl = cfg.normalizedWorkerBaseUrl,
+                        secondaryWorkerUrl = cfg.normalizedSecondaryWorkerBaseUrl,
                         authToken = cfg.authToken
                     )
-                } else if (!cfg.isWorkerConfigured) {
-                    lastCheckedWorkerUrl = ""
+                } else if (!cfg.hasAnyCloudBackend) {
+                    lastCheckedPair = ""
                 }
             }
         }
@@ -634,16 +636,22 @@ class CineVaultViewModel(
         authToken: String,
         routingMode: StreamRoutingMode,
         endpoints: EndpointPaths,
-        workerBaseUrl: String? = null
+        workerBaseUrl: String? = null,
+        secondaryWorkerBaseUrl: String? = null
     ) {
         val cleanBase = normalizeHttpUrl(baseUrl)
         val cleanWorker = workerBaseUrl?.let { normalizeHttpUrl(it) }
+        val cleanSecondary = secondaryWorkerBaseUrl?.let { normalizeHttpUrl(it) }
         if (baseUrl.isNotBlank() && cleanBase == null) {
             _snackbarMessages.tryEmit("Server Base URL must start with http:// or https://")
             return
         }
         if (!workerBaseUrl.isNullOrBlank() && cleanWorker == null) {
-            _snackbarMessages.tryEmit("Cloud Playback API URL must start with http:// or https://")
+            _snackbarMessages.tryEmit("Primary Cloud Playback API URL must start with http:// or https://")
+            return
+        }
+        if (!secondaryWorkerBaseUrl.isNullOrBlank() && cleanSecondary == null) {
+            _snackbarMessages.tryEmit("Secondary Failover Backend URL must start with http:// or https://")
             return
         }
         viewModelScope.launch {
@@ -652,13 +660,18 @@ class CineVaultViewModel(
                 authToken = authToken.trim(),
                 routingMode = routingMode,
                 endpoints = endpoints,
-                workerBaseUrl = cleanWorker
+                workerBaseUrl = cleanWorker,
+                secondaryWorkerBaseUrl = cleanSecondary
             )
             _snackbarMessages.tryEmit("Server settings saved")
             _providerCapabilities.value = catalogueRepository.getProviderCapabilities()
             refreshHomeFeed()
-            if (!cleanWorker.isNullOrBlank()) {
-                _backendHealth.value = playbackRepository.checkBackendHealth(cleanWorker, authToken.trim())
+            if (!cleanWorker.isNullOrBlank() || !cleanSecondary.isNullOrBlank()) {
+                _backendHealth.value = playbackRepository.checkBackendHealthWithFailover(
+                    primaryWorkerUrl = cleanWorker.orEmpty(),
+                    secondaryWorkerUrl = cleanSecondary.orEmpty(),
+                    authToken = authToken.trim()
+                )
             } else {
                 _backendHealth.value = null
             }
@@ -671,19 +684,22 @@ class CineVaultViewModel(
         authToken: String,
         routingMode: StreamRoutingMode,
         endpoints: EndpointPaths,
-        workerBaseUrl: String = ""
+        workerBaseUrl: String = "",
+        secondaryWorkerBaseUrl: String = ""
     ) {
         val trimmedBase = baseUrl.trim()
         val trimmedWorker = workerBaseUrl.trim()
+        val trimmedSecondary = secondaryWorkerBaseUrl.trim()
         val cleanBase = normalizeHttpUrl(trimmedBase)
         val cleanWorker = normalizeHttpUrl(trimmedWorker)
+        val cleanSecondary = normalizeHttpUrl(trimmedSecondary)
 
-        if (trimmedBase.isBlank() && trimmedWorker.isBlank()) {
+        if (trimmedBase.isBlank() && trimmedWorker.isBlank() && trimmedSecondary.isBlank()) {
             _diagnostics.value = ServerDiagnostics(
                 isChecking = false,
                 reachable = false,
                 summary = "No backend URL entered",
-                hint = "Enter your CineVault Cloud Playback API URL or your MovieBox FastAPI Server URL first."
+                hint = "Enter your Primary AWS EC2 Cloud Playback API URL, Secondary Failover URL, or MovieBox FastAPI Server URL first."
             )
             return
         }
@@ -700,8 +716,17 @@ class CineVaultViewModel(
             _diagnostics.value = ServerDiagnostics(
                 isChecking = false,
                 reachable = false,
-                summary = "Invalid Cloud Playback API URL",
-                hint = "URL must start with http:// or https:// (for example https://cinevault-backend-xxxx.run.app)."
+                summary = "Invalid Primary Cloud Playback API URL",
+                hint = "URL must start with http:// or https:// (for example https://api.yourdomain.com)."
+            )
+            return
+        }
+        if (trimmedSecondary.isNotBlank() && cleanSecondary == null) {
+            _diagnostics.value = ServerDiagnostics(
+                isChecking = false,
+                reachable = false,
+                summary = "Invalid Secondary Failover Backend URL",
+                hint = "URL must start with http:// or https:// (for example https://backup-api.yourdomain.com)."
             )
             return
         }
@@ -709,12 +734,20 @@ class CineVaultViewModel(
         viewModelScope.launch {
             _diagnostics.value = ServerDiagnostics(
                 isChecking = true,
-                summary = if (!cleanWorker.isNullOrBlank()) "Probing CineVault Cloud Playback API…" else "Probing MovieBox FastAPI backend…"
+                summary = if (!cleanWorker.isNullOrBlank() || !cleanSecondary.isNullOrBlank()) {
+                    "Probing CineVault Cloud Playback API…"
+                } else {
+                    "Probing MovieBox FastAPI backend…"
+                }
             )
 
             var healthReport: BackendHealthReport? = null
-            if (!cleanWorker.isNullOrBlank()) {
-                healthReport = playbackRepository.checkBackendHealth(cleanWorker, authToken.trim())
+            if (!cleanWorker.isNullOrBlank() || !cleanSecondary.isNullOrBlank()) {
+                healthReport = playbackRepository.checkBackendHealthWithFailover(
+                    primaryWorkerUrl = cleanWorker.orEmpty(),
+                    secondaryWorkerUrl = cleanSecondary.orEmpty(),
+                    authToken = authToken.trim()
+                )
                 _backendHealth.value = healthReport
             } else {
                 _backendHealth.value = null

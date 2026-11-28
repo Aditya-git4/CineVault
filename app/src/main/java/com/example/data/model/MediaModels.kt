@@ -133,6 +133,7 @@ data class ServerConfig(
     val baseUrl: String = "",
     val authToken: String = "",
     val workerBaseUrl: String = "",
+    val secondaryWorkerBaseUrl: String = "",
     val routingMode: StreamRoutingMode = StreamRoutingMode.DIRECT,
     val preferredQuality: String = "AUTO",
     val preferredSpeed: Float = 1.0f,
@@ -151,6 +152,24 @@ data class ServerConfig(
 
     val normalizedWorkerBaseUrl: String
         get() = workerBaseUrl.trim().trimEnd('/')
+
+    val isSecondaryWorkerConfigured: Boolean
+        get() = secondaryWorkerBaseUrl.trim().let { it.startsWith("http://") || it.startsWith("https://") }
+
+    val normalizedSecondaryWorkerBaseUrl: String
+        get() = secondaryWorkerBaseUrl.trim().trimEnd('/')
+
+    /** Ordered list of configured Cloud Playback API backends: Primary (AWS EC2) first, optional Secondary failover second. */
+    val workerCandidateUrls: List<String>
+        get() = buildList {
+            if (isWorkerConfigured) add(normalizedWorkerBaseUrl)
+            if (isSecondaryWorkerConfigured && normalizedSecondaryWorkerBaseUrl != normalizedWorkerBaseUrl) {
+                add(normalizedSecondaryWorkerBaseUrl)
+            }
+        }
+
+    val hasAnyCloudBackend: Boolean
+        get() = workerCandidateUrls.isNotEmpty()
 }
 
 data class MediaItem(

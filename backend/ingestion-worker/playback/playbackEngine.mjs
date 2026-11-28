@@ -24,11 +24,50 @@ export class PlaybackEngine {
     this.metadataEnrichment = metadataEnrichment;
   }
 
-  getEnabledProvidersForType(mediaType) {
+  isProviderEligible(provider, mediaType) {
     const type = String(mediaType || 'MOVIE').toUpperCase();
-    return this.providers.filter(
-      (p) => p.enabled && p.isConfigured && p.supportedMediaTypes.includes(type)
-    );
+    if (!provider.enabled || !provider.isConfigured) return false;
+    if (!provider.supportedMediaTypes.includes(type)) return false;
+    // Optional providers (e.g. Rust TUI provider) are skipped automatically if the health monitor
+    // recently marked them unhealthy so they never add latency or disrupt healthy providers.
+    if (provider.isOptional && this.healthMonitor) {
+      const cached = this.healthMonitor.lastChecks?.get(provider.id);
+      if (cached && cached.healthy === false) {
+        const checkedMs = cached.lastCheckedAt ? Date.parse(cached.lastCheckedAt) : 0;
+        if (checkedMs > 0 && Date.now() - checkedMs < 60_000) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  getEnabledProvidersForType(mediaType) {
+    return this.providers.filter((p) => this.isProviderEligible(p, mediaType));
+  }
+
+  mergeDeduplicatedSources({
+    targetList,
+    seenUris,
+    incomingSources = [],
+    providerCode = '',
+    primaryMovieBoxSucceeded = false
+  }) {
+    let added = 0;
+    for (const src of incomingSources) {
+      if (!src || !src.uri) continue;
+      const srcId = String(src.sourceProviderId || '').toLowerCase();
+      // Do not duplicate MovieBox results from optional TUI provider when primary MovieBox succeeded
+      if (primaryMovieBoxSucceeded && providerCode === 'TUI' && srcId === 'tui:moviebox') {
+        continue;
+      }
+      const normUri = String(src.uri).trim();
+      if (seenUris.has(normUri)) continue;
+      seenUris.add(normUri);
+      targetList.push(src);
+      added += 1;
+    }
+    return added;
   }
 
   async checkAvailability({
@@ -71,7 +110,7 @@ export class PlaybackEngine {
         subtitles: [],
         providerStatuses: [],
         message: 'No playback provider is currently configured for this media type.',
-        detailHint: 'Configure MOVIEBOX_BASE_URL, MXPLAYER_BASE_URL, or ANIFLOW_BASE_URL on your CineVault backend.'
+        detailHint: 'Configure MOVIEBOX_BASE_URL, MXPLAYER_BASE_URL, ANIFLOW_BASE_URL, or optional TUI_PROVIDER_BASE_URL on your CineVault backend.'
       };
     }
 
@@ -86,6 +125,7 @@ export class PlaybackEngine {
     }
 
     const target = {
+      mediaId,
       title,
       originalTitle,
       releaseYear,
@@ -101,8 +141,10 @@ export class PlaybackEngine {
     const providerStatuses = [];
     const aggregatedSources = [];
     const aggregatedSubtitles = [];
+    const seenUris = new Set();
     let winningProvider = null;
     let winningMovieBoxId = knownIds.movieboxId || '';
+    let primaryMovieBoxSucceeded = false;
 
     for (const provider of activeProviders) {
       try {
@@ -118,7 +160,11 @@ export class PlaybackEngine {
         }
 
         // Persist confirmed stable external ID (never stream URLs)
-        if (match.reason !== 'KNOWN_EXTERNAL_ID' && !String(match.externalId).includes(':')) {
+        if (
+          match.reason !== 'KNOWN_EXTERNAL_ID' &&
+          match.reason !== 'TUI_COORDINATOR_QUERY' &&
+          !String(match.externalId).includes(':')
+        ) {
           await this.idMatcher.saveConfirmedMapping(mediaId, normType, provider.providerCode, match.externalId);
         }
         if (provider.providerCode === 'MOVIEBOX') {
@@ -128,21 +174,35 @@ export class PlaybackEngine {
         const resolved = await provider.resolveSources({
           externalId: match.externalId,
           season: probeSeason,
-          episode: probeEpisode
+          episode: probeEpisode,
+          excludeMovieBox: provider.providerCode === 'TUI' && primaryMovieBoxSucceeded
         });
+
+        const addedCount = resolved.status === PLAYBACK_STATUS.AVAILABLE
+          ? this.mergeDeduplicatedSources({
+              targetList: aggregatedSources,
+              seenUris,
+              incomingSources: resolved.sources,
+              providerCode: provider.providerCode,
+              primaryMovieBoxSucceeded
+            })
+          : 0;
+
+        if (provider.providerCode === 'MOVIEBOX' && addedCount > 0) {
+          primaryMovieBoxSucceeded = true;
+        }
 
         providerStatuses.push({
           provider: provider.id,
           name: provider.displayName,
           status: resolved.status,
-          externalId: match.externalId,
-          sourceCount: resolved.sources?.length || 0,
+          externalId: match.reason === 'TUI_COORDINATOR_QUERY' ? null : match.externalId,
+          sourceCount: addedCount,
           message: resolved.message || null
         });
 
-        if (resolved.status === PLAYBACK_STATUS.AVAILABLE && resolved.sources.length > 0) {
-          if (!winningProvider) winningProvider = provider.displayName;
-          aggregatedSources.push(...resolved.sources);
+        if (addedCount > 0) {
+          if (!winningProvider) winningProvider = aggregatedSources[0]?.provider || provider.displayName;
           for (const sub of resolved.subtitles || []) {
             if (!aggregatedSubtitles.some((s) => s.url === sub.url)) {
               aggregatedSubtitles.push(sub);
@@ -227,12 +287,14 @@ export class PlaybackEngine {
     }
 
     const knownIds = await this.idMatcher.getKnownExternalIds(mediaId, hints);
-    const target = { title, originalTitle, releaseYear, mediaType: normType, ...knownIds };
+    const target = { mediaId, title, originalTitle, releaseYear, mediaType: normType, ...knownIds };
 
     const allSources = [];
     const allSubtitles = [];
+    const seenUris = new Set();
     const providerStatuses = [];
     let primaryProvider = '';
+    let primaryMovieBoxSucceeded = false;
 
     for (const provider of activeProviders) {
       try {
@@ -246,17 +308,30 @@ export class PlaybackEngine {
           season,
           episode,
           audioPreference,
-          languageId
+          languageId,
+          excludeMovieBox: provider.providerCode === 'TUI' && primaryMovieBoxSucceeded
         });
+        const addedCount = resolved.status === PLAYBACK_STATUS.AVAILABLE
+          ? this.mergeDeduplicatedSources({
+              targetList: allSources,
+              seenUris,
+              incomingSources: resolved.sources,
+              providerCode: provider.providerCode,
+              primaryMovieBoxSucceeded
+            })
+          : 0;
+        if (provider.providerCode === 'MOVIEBOX' && addedCount > 0) {
+          primaryMovieBoxSucceeded = true;
+        }
         providerStatuses.push({
           provider: provider.id,
           name: provider.displayName,
           status: resolved.status,
+          sourceCount: addedCount,
           message: resolved.message || null
         });
-        if (resolved.status === PLAYBACK_STATUS.AVAILABLE && resolved.sources.length > 0) {
-          if (!primaryProvider) primaryProvider = provider.displayName;
-          allSources.push(...resolved.sources);
+        if (addedCount > 0) {
+          if (!primaryProvider) primaryProvider = allSources[0]?.provider || provider.displayName;
           for (const sub of resolved.subtitles || []) {
             if (!allSubtitles.some((s) => s.url === sub.url)) allSubtitles.push(sub);
           }

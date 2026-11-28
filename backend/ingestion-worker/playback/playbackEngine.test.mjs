@@ -73,13 +73,15 @@ test('HTTP server exposes /health, /api/playback/health, and /api/playback/provi
     assert.equal(phBody.healthyProviderCount, 2);
     const hiAnime = phBody.providers.find((p) => p.id === 'hianime');
     assert.equal(hiAnime.enabled, false);
+    const tui = phBody.providers.find((p) => p.id === 'tui');
+    assert.equal(tui.enabled, false);
     const mx = phBody.providers.find((p) => p.id === 'mxplayer');
     assert.equal(mx.healthy, false);
 
     const pRes = await fetch(`${baseUrl}/api/playback/providers`);
     assert.equal(pRes.status, 200);
     const pBody = await pRes.json();
-    assert.equal(pBody.providers.length, 4);
+    assert.equal(pBody.providers.length, 5);
   });
 });
 

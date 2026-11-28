@@ -1,0 +1,18 @@
+CineVault Optional Headless Rust Provider Service (cinevault-tui-provider)
+
+Attribution & License Notice:
+The decoupled async `Provider` and `ReleaseProvider` trait pattern, multi-source
+provider catalog separation (MovieBox, 4KHDHub, Dramachi, Stremio HTTP Addons),
+and headless service architecture in this directory are inspired by:
+
+  MovieBox-Tui (https://github.com/mesamirh/MovieBox-Tui)
+  Dual-licensed under MIT License and Apache License, Version 2.0.
+
+Differences from upstream MovieBox-Tui:
+- All terminal UI (Ratatui / Crossterm), keyboard input handling, local media
+  player spawning (mpv / VLC / IINA), and local media proxy relay code have been
+  intentionally excluded.
+- Exposes internal-only HTTP JSON endpoints (`/api/tui/*`) authenticated via
+  `X-Internal-Token` for CineVault's Node.js PlaybackEngine coordinator.
+- Enforces server-side URL validation, concurrency limits, timeouts, DRM/access
+  control respect, and zero caching of expired signed stream URLs.

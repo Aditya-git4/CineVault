@@ -44,6 +44,38 @@ class PlaybackRepository(
         authToken: String = ""
     ): BackendHealthReport = playbackProvider.fetchCloudHealth(workerBaseUrl, authToken)
 
+    suspend fun checkBackendHealthWithFailover(
+        primaryWorkerUrl: String,
+        secondaryWorkerUrl: String = "",
+        authToken: String = ""
+    ): BackendHealthReport {
+        val candidates = buildList {
+            val p = primaryWorkerUrl.trim().trimEnd('/')
+            val s = secondaryWorkerUrl.trim().trimEnd('/')
+            if (p.startsWith("http://") || p.startsWith("https://")) add(p)
+            if ((s.startsWith("http://") || s.startsWith("https://")) && s != p) add(s)
+        }
+        if (candidates.isEmpty()) {
+            return BackendHealthReport(
+                reachable = false,
+                summary = "No Cloud Playback backend configured"
+            )
+        }
+        var lastReport: BackendHealthReport? = null
+        candidates.forEachIndexed { idx, url ->
+            val report = playbackProvider.fetchCloudHealth(url, authToken)
+            if (report.reachable) {
+                return if (idx == 0) {
+                    report
+                } else {
+                    report.copy(summary = "Failover secondary backend active: ${report.summary}")
+                }
+            }
+            lastReport = report
+        }
+        return lastReport ?: BackendHealthReport(reachable = false, summary = "All configured backends are unreachable")
+    }
+
     /**
      * Evaluates true playback availability for a MediaDetail:
      * 1. Checks release date / upcoming status -> NOT_RELEASED immediately.
@@ -77,55 +109,62 @@ class PlaybackRepository(
 
         // 2. If Cloud Playback API (workerBaseUrl) is configured, prefer it so user does not need a PC running locally
         val mergedIds = mergeExternalIds(detail)
-        if (config.isWorkerConfigured) {
+        if (config.hasAnyCloudBackend) {
             val idToken = getOptionalFirebaseIdToken()
-            val cloudOutcome = playbackProvider.fetchCloudAvailability(
-                workerBaseUrl = config.normalizedWorkerBaseUrl,
-                canonicalMediaId = canonicalId,
-                title = item.title,
-                originalTitle = detail.originalTitle.ifBlank { item.originalTitle },
-                releaseYear = releaseYear,
-                releaseDate = releaseDate,
-                mediaType = item.mediaType,
-                movieboxIdHint = resolveKnownMovieBoxId(detail).orEmpty(),
-                externalIds = mergedIds,
-                status = status,
-                firebaseIdToken = idToken
-            )
-            val cloudResult = cloudOutcome.getOrNull()
+            var lastReachableUnavailable: PlaybackAvailabilityResult? = null
+            var lastErrorMsg = ""
 
-            if (cloudResult != null) {
-                if (cloudResult.movieboxSubjectId.isNotBlank()) {
-                    confirmedMappings[canonicalId] = MovieBoxMappingMatch(
-                        movieboxSubjectId = cloudResult.movieboxSubjectId,
-                        matchedTitle = cloudResult.matchedTitle.ifBlank { item.title },
-                        matchReason = "CLOUD_PLAYBACK_API",
-                        availableLanguages = cloudResult.availableLanguages
-                    )
-                }
-                // Only fall back to direct MovieBox server if backend reported missing upstream AND direct MovieBox URL is configured
-                if (cloudResult.state != PlaybackAvailabilityState.PROVIDER_UNAVAILABLE || !config.isConfigured) {
-                    return if (cloudResult.state == PlaybackAvailabilityState.PROVIDER_UNAVAILABLE) {
-                        cloudResult.copy(
-                            message = cloudResult.message.ifBlank {
-                                "CineVault backend is connected, but no upstream playback provider is configured."
-                            },
-                            detailHint = cloudResult.detailHint.ifBlank {
-                                "Backend reachable, but upstream providers (MOVIEBOX_BASE_URL, MXPLAYER_BASE_URL, ANIFLOW_BASE_URL) are not configured."
-                            }
+            for (backendUrl in config.workerCandidateUrls) {
+                val cloudOutcome = playbackProvider.fetchCloudAvailability(
+                    workerBaseUrl = backendUrl,
+                    canonicalMediaId = canonicalId,
+                    title = item.title,
+                    originalTitle = detail.originalTitle.ifBlank { item.originalTitle },
+                    releaseYear = releaseYear,
+                    releaseDate = releaseDate,
+                    mediaType = item.mediaType,
+                    movieboxIdHint = resolveKnownMovieBoxId(detail).orEmpty(),
+                    externalIds = mergedIds,
+                    status = status,
+                    firebaseIdToken = idToken
+                )
+                val cloudResult = cloudOutcome.getOrNull()
+
+                if (cloudResult != null) {
+                    if (cloudResult.movieboxSubjectId.isNotBlank()) {
+                        confirmedMappings[canonicalId] = MovieBoxMappingMatch(
+                            movieboxSubjectId = cloudResult.movieboxSubjectId,
+                            matchedTitle = cloudResult.matchedTitle.ifBlank { item.title },
+                            matchReason = "CLOUD_PLAYBACK_API",
+                            availableLanguages = cloudResult.availableLanguages
                         )
-                    } else {
-                        cloudResult
                     }
+                    if (cloudResult.state != PlaybackAvailabilityState.PROVIDER_UNAVAILABLE) {
+                        return cloudResult
+                    }
+                    lastReachableUnavailable = cloudResult.copy(
+                        message = cloudResult.message.ifBlank {
+                            "CineVault backend is connected, but no upstream playback provider is configured."
+                        },
+                        detailHint = cloudResult.detailHint.ifBlank {
+                            "Backend reachable, but upstream providers (MOVIEBOX_BASE_URL, MXPLAYER_BASE_URL, ANIFLOW_BASE_URL, or optional TUI_PROVIDER_BASE_URL) are not configured."
+                        }
+                    )
+                } else {
+                    lastErrorMsg = cloudOutcome.exceptionOrNull()?.localizedMessage.orEmpty()
                 }
-            } else if (!config.isConfigured) {
-                val errMsg = cloudOutcome.exceptionOrNull()?.localizedMessage.orEmpty()
+            }
+
+            if (lastReachableUnavailable != null && !config.isConfigured) {
+                return lastReachableUnavailable
+            }
+            if (lastReachableUnavailable == null && !config.isConfigured) {
                 return PlaybackAvailabilityResult(
                     state = PlaybackAvailabilityState.PROVIDER_UNAVAILABLE,
                     canonicalMediaId = canonicalId,
                     message = "CineVault Cloud Playback backend is unreachable.",
-                    detailHint = errMsg.ifBlank {
-                        "Could not connect to ${config.normalizedWorkerBaseUrl}. Verify the backend is running and reachable over HTTPS."
+                    detailHint = lastErrorMsg.ifBlank {
+                        "Could not connect to ${config.workerCandidateUrls.joinToString(" or ")}. Firebase catalogue remains available; verify your AWS EC2 or secondary backend is reachable over HTTPS."
                     }
                 )
             }
@@ -222,25 +261,32 @@ class PlaybackRepository(
         val config = configOverride ?: serverConfigRepository?.configFlow?.first() ?: ServerConfig()
         val cachedMbId = movieboxSubjectIdHint.ifBlank { confirmedMappings[canonicalMediaId]?.movieboxSubjectId.orEmpty() }
 
-        if (config.isWorkerConfigured) {
+        if (config.hasAnyCloudBackend) {
             val idToken = getOptionalFirebaseIdToken()
-            val cloudOutcome = playbackProvider.fetchCloudSources(
-                workerBaseUrl = config.normalizedWorkerBaseUrl,
-                canonicalMediaId = canonicalMediaId,
-                movieboxSubjectId = MovieBoxSubjectMatcher.extractRawMovieBoxId(cachedMbId).orEmpty(),
-                mediaType = mediaType,
-                seasonNumber = seasonNumber,
-                episodeNumber = episodeNumber,
-                languageId = languageSubjectId.orEmpty(),
-                audioPreference = audioPreference,
-                title = title,
-                originalTitle = originalTitle,
-                releaseYear = releaseYear,
-                externalIds = externalIds,
-                firebaseIdToken = idToken
-            )
-            if (cloudOutcome.state != PlaybackAvailabilityState.PROVIDER_UNAVAILABLE || !config.isConfigured) {
-                return cloudOutcome
+            var lastCloudOutcome: MovieBoxPlaybackProvider.StreamResolutionOutcome? = null
+            for (backendUrl in config.workerCandidateUrls) {
+                val cloudOutcome = playbackProvider.fetchCloudSources(
+                    workerBaseUrl = backendUrl,
+                    canonicalMediaId = canonicalMediaId,
+                    movieboxSubjectId = MovieBoxSubjectMatcher.extractRawMovieBoxId(cachedMbId).orEmpty(),
+                    mediaType = mediaType,
+                    seasonNumber = seasonNumber,
+                    episodeNumber = episodeNumber,
+                    languageId = languageSubjectId.orEmpty(),
+                    audioPreference = audioPreference,
+                    title = title,
+                    originalTitle = originalTitle,
+                    releaseYear = releaseYear,
+                    externalIds = externalIds,
+                    firebaseIdToken = idToken
+                )
+                if (cloudOutcome.state != PlaybackAvailabilityState.PROVIDER_UNAVAILABLE) {
+                    return cloudOutcome
+                }
+                lastCloudOutcome = cloudOutcome
+            }
+            if (lastCloudOutcome != null && !config.isConfigured) {
+                return lastCloudOutcome
             }
         }
 

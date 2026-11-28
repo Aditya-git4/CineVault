@@ -421,5 +421,94 @@ class PlaybackIntegrationTest {
         assertEquals(PlaybackAvailabilityState.PROVIDER_UNAVAILABLE, unreachable.state)
         assertTrue(unreachable.message.contains("unreachable", ignoreCase = true))
     }
+
+    @Test
+    fun primaryBackendFailure_automaticallyFailsOverToSecondaryBackend() = runBlocking {
+        // Reserve a closed port to simulate an unreachable primary AWS EC2 backend
+        val deadServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val deadPrimaryUrl = "http://127.0.0.1:${deadServer.address.port}"
+        deadServer.stop(0)
+
+        // Start healthy secondary backup backend
+        val backupServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val backupUrl = "http://127.0.0.1:${backupServer.address.port}"
+
+        backupServer.createContext("/api/playback/health") { ex ->
+            val body = """
+                {
+                  "backendStatus": "ok",
+                  "status": "healthy",
+                  "firebaseReady": true,
+                  "checkedAt": "2026-11-28T19:00:00.000Z",
+                  "providers": [
+                    { "id": "moviebox", "name": "MovieBox", "supportedMediaTypes": ["MOVIE", "SERIES"], "configured": true, "enabled": true, "healthy": true, "message": "OK" }
+                  ]
+                }
+            """.trimIndent().toByteArray()
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+
+        backupServer.createContext("/api/playback/availability/tmdb_movie_27205") { ex ->
+            val body = """
+                {
+                  "mediaId": "tmdb_movie_27205",
+                  "status": "AVAILABLE",
+                  "provider": "MovieBox",
+                  "bestQualityLabel": "1080p",
+                  "sources": [
+                    {
+                      "provider": "MovieBox",
+                      "uri": "https://cdn.backup.example/inception_1080p.m3u8",
+                      "format": "HLS",
+                      "quality": "1080p"
+                    }
+                  ],
+                  "subtitles": []
+                }
+            """.trimIndent().toByteArray()
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+
+        backupServer.start()
+        try {
+            val repo = PlaybackRepository(playbackProvider = MovieBoxPlaybackProvider(OkHttpClient()))
+
+            // 1. Health check fails over seamlessly to secondary backend
+            val health = repo.checkBackendHealthWithFailover(
+                primaryWorkerUrl = deadPrimaryUrl,
+                secondaryWorkerUrl = backupUrl
+            )
+            assertTrue(health.reachable)
+            assertTrue(health.summary.contains("Failover secondary backend", ignoreCase = true))
+
+            // 2. Availability fails over seamlessly when primary is unreachable
+            val cfg = ServerConfig(
+                workerBaseUrl = deadPrimaryUrl,
+                secondaryWorkerBaseUrl = backupUrl
+            )
+            val detail = MediaDetail(
+                item = MediaItem(
+                    subjectId = "tmdb_movie_27205",
+                    title = "Inception",
+                    releaseDate = "2010-07-16",
+                    releaseYear = "2010",
+                    mediaType = MediaType.MOVIE,
+                    primaryProvider = ProviderId.TMDB
+                ),
+                status = "Released"
+            )
+            val avail = repo.checkAvailability(detail, cfg)
+            assertEquals(PlaybackAvailabilityState.AVAILABLE, avail.state)
+            assertTrue(avail.isPlayable)
+            assertEquals("MovieBox", avail.providerName)
+        } finally {
+            backupServer.stop(0)
+        }
+    }
 }
+
 

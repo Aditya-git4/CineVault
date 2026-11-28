@@ -97,6 +97,7 @@ export function normalizeSource(raw) {
 
   return {
     provider: String(raw.provider || 'unknown'),
+    sourceProviderId: String(raw.sourceProviderId || raw.providerId || raw.provider || 'unknown'),
     format: detected.format,
     mimeType: raw.mimeType || detected.mimeType,
     supported: detected.supported && !Boolean(raw.isDrmProtected),

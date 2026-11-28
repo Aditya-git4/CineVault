@@ -7,6 +7,7 @@ import { MovieBoxProvider } from './playback/providers/movieBoxProvider.mjs';
 import { MXPlayerProvider } from './playback/providers/mxPlayerProvider.mjs';
 import { AniFlowProvider } from './playback/providers/aniFlowProvider.mjs';
 import { HiAnimeProvider } from './playback/providers/hiAnimeProvider.mjs';
+import { TuiProvider } from './playback/providers/tuiProvider.mjs';
 import { MetadataEnrichmentProvider } from './playback/providers/metadataEnrichmentProvider.mjs';
 import { PlaybackHealthMonitor } from './playback/healthMonitor.mjs';
 import { PlaybackEngine } from './playback/playbackEngine.mjs';
@@ -35,13 +36,24 @@ async function initFirebaseSafe(databaseId) {
   }
 }
 
-function sendJson(res, statusCode, body) {
+function buildCorsHeaders(req, allowedOrigins) {
+  const origin = String(req?.headers?.origin || '').trim();
+  if (!origin || !allowedOrigins || allowedOrigins.size === 0 || !allowedOrigins.has(origin)) {
+    return {};
+  }
+  return {
+    'Access-Control-Allow-Origin': origin,
+    Vary: 'Origin',
+    'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS'
+  };
+}
+
+function sendJson(res, statusCode, body, extraHeaders = {}) {
   res.writeHead(statusCode, {
     'Content-Type': 'application/json',
     'Cache-Control': 'no-store',
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Headers': 'Authorization, Content-Type',
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS'
+    ...extraHeaders
   });
   res.end(JSON.stringify(body));
 }
@@ -70,6 +82,12 @@ export async function createCineVaultBackend(options = {}) {
   const databaseId = (options.databaseId || env.FIRESTORE_DATABASE_ID || DEFAULT_DATABASE_ID).trim();
   const ownerEmail = (options.ownerEmail || env.OWNER_EMAIL || 'jaiswaladitya880@gmail.com').trim().toLowerCase();
   const schedulerSecret = (options.schedulerSecret ?? env.SCHEDULER_SECRET ?? '').trim();
+  const allowedOrigins = new Set(
+    String(env.CORS_ALLOWED_ORIGINS || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+  );
 
   const fb = options.db !== undefined || options.auth !== undefined
     ? { db: options.db || null, auth: options.auth || null, firebaseReady: Boolean(options.db) }
@@ -106,6 +124,12 @@ export async function createCineVaultBackend(options = {}) {
       baseUrl: env.HIANIME_BASE_URL || '',
       authToken: env.HIANIME_AUTH_TOKEN || '',
       enabled: String(env.HIANIME_ENABLED || '').toLowerCase() === 'true',
+      fetchImpl: options.fetchImpl
+    }),
+    new TuiProvider({
+      baseUrl: env.TUI_PROVIDER_BASE_URL || '',
+      internalToken: env.TUI_PROVIDER_INTERNAL_TOKEN || '',
+      enabled: String(env.TUI_PROVIDER_ENABLED || '').toLowerCase() === 'true',
       fetchImpl: options.fetchImpl
     })
   ];
@@ -153,12 +177,9 @@ export async function createCineVaultBackend(options = {}) {
 
   async function handler(req, res) {
     try {
+      const corsHeaders = buildCorsHeaders(req, allowedOrigins);
       if (req.method === 'OPTIONS') {
-        res.writeHead(204, {
-          'Access-Control-Allow-Origin': '*',
-          'Access-Control-Allow-Headers': 'Authorization, Content-Type',
-          'Access-Control-Allow-Methods': 'GET, POST, OPTIONS'
-        });
+        res.writeHead(204, corsHeaders);
         return res.end();
       }
       const url = new URL(req.url || '/', 'http://localhost');

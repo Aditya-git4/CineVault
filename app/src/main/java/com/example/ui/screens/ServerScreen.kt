@@ -101,23 +101,33 @@ fun ServerScreen(
     var baseUrlInput by remember { mutableStateOf(config.baseUrl) }
     var authTokenInput by remember { mutableStateOf(config.authToken) }
     var workerUrlInput by remember { mutableStateOf(config.workerBaseUrl) }
+    var secondaryWorkerUrlInput by remember { mutableStateOf(config.secondaryWorkerBaseUrl) }
     var routingMode by remember { mutableStateOf(config.routingMode) }
     var endpoints by remember { mutableStateOf(config.endpoints) }
-    var hydratedFromStore by remember { mutableStateOf(config.isConfigured || config.isWorkerConfigured) }
+    var hydratedFromStore by remember { mutableStateOf(config.isConfigured || config.hasAnyCloudBackend) }
     var showToken by remember { mutableStateOf(false) }
     var showOverrides by remember { mutableStateOf(false) }
     var expandedGuideIdx by remember { mutableStateOf(0) }
 
-    LaunchedEffect(config.baseUrl, config.authToken, config.workerBaseUrl, config.routingMode, config.endpoints) {
-        if (!hydratedFromStore && (config.baseUrl.isNotBlank() || config.workerBaseUrl.isNotBlank() || config.authToken.isNotBlank())) {
+    LaunchedEffect(
+        config.baseUrl,
+        config.authToken,
+        config.workerBaseUrl,
+        config.secondaryWorkerBaseUrl,
+        config.routingMode,
+        config.endpoints
+    ) {
+        if (!hydratedFromStore && (config.baseUrl.isNotBlank() || config.workerBaseUrl.isNotBlank() || config.secondaryWorkerBaseUrl.isNotBlank() || config.authToken.isNotBlank())) {
             baseUrlInput = config.baseUrl
             authTokenInput = config.authToken
             workerUrlInput = config.workerBaseUrl
+            secondaryWorkerUrlInput = config.secondaryWorkerBaseUrl
             hydratedFromStore = true
         } else {
             if (baseUrlInput.isBlank() && config.baseUrl.isNotBlank()) baseUrlInput = config.baseUrl
             if (authTokenInput.isBlank() && config.authToken.isNotBlank()) authTokenInput = config.authToken
             if (workerUrlInput.isBlank() && config.workerBaseUrl.isNotBlank()) workerUrlInput = config.workerBaseUrl
+            if (secondaryWorkerUrlInput.isBlank() && config.secondaryWorkerBaseUrl.isNotBlank()) secondaryWorkerUrlInput = config.secondaryWorkerBaseUrl
         }
         routingMode = config.routingMode
         endpoints = config.endpoints
@@ -227,10 +237,10 @@ fun ServerScreen(
                     OutlinedTextField(
                         value = workerUrlInput,
                         onValueChange = { workerUrlInput = it },
-                        label = { Text("Cloud Playback API & Ingestion Worker URL") },
+                        label = { Text("Primary Cloud Playback API URL (AWS EC2)") },
                         placeholder = {
                             Text(
-                                text = "https://cinevault-backend-xxxx.run.app",
+                                text = "https://api.yourdomain.com",
                                 fontFamily = JetBrainsMonoFontFamily,
                                 style = MaterialTheme.typography.bodySmall
                             )
@@ -244,6 +254,28 @@ fun ServerScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("worker_url_input")
+                    )
+
+                    OutlinedTextField(
+                        value = secondaryWorkerUrlInput,
+                        onValueChange = { secondaryWorkerUrlInput = it },
+                        label = { Text("Optional Secondary Backend URL (Failover)") },
+                        placeholder = {
+                            Text(
+                                text = "https://backup-api.yourdomain.com (optional)",
+                                fontFamily = JetBrainsMonoFontFamily,
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        },
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = JetBrainsMonoFontFamily),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = MaterialTheme.colorScheme.primary,
+                            unfocusedBorderColor = MaterialTheme.colorScheme.outline
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("secondary_worker_url_input")
                     )
 
                     Text(
@@ -330,7 +362,8 @@ fun ServerScreen(
                                     authToken = authTokenInput,
                                     routingMode = routingMode,
                                     endpoints = endpoints,
-                                    workerBaseUrl = workerUrlInput
+                                    workerBaseUrl = workerUrlInput,
+                                    secondaryWorkerBaseUrl = secondaryWorkerUrlInput
                                 )
                             },
                             enabled = !diagnostics.isChecking,
@@ -354,7 +387,14 @@ fun ServerScreen(
 
                         Button(
                             onClick = {
-                                viewModel.saveServerConfig(baseUrlInput, authTokenInput, routingMode, endpoints, workerUrlInput)
+                                viewModel.saveServerConfig(
+                                    baseUrl = baseUrlInput,
+                                    authToken = authTokenInput,
+                                    routingMode = routingMode,
+                                    endpoints = endpoints,
+                                    workerBaseUrl = workerUrlInput,
+                                    secondaryWorkerBaseUrl = secondaryWorkerUrlInput
+                                )
                             },
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = MaterialTheme.colorScheme.primary,
