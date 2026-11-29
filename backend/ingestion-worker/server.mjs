@@ -16,9 +16,10 @@ import { PLAYBACK_STATUS } from './playback/types.mjs';
 
 const DEFAULT_DATABASE_ID = 'ai-studio-android-cinevaul-6c62e230-52e4-4a36-adad-a37e165a878c';
 
-async function initFirebaseSafe({ databaseId, env = process.env }) {
+async function initFirebaseSafe({ databaseId, env = process.env, requirePlaybackAuth = true }) {
   const credPath = String(env.GOOGLE_APPLICATION_CREDENTIALS || '').trim();
   const projectId = String(env.FIREBASE_PROJECT_ID || env.GCLOUD_PROJECT || '').trim();
+  const isProduction = String(env.NODE_ENV || '').toLowerCase() === 'production';
   const credentialsConfigured = credPath.length > 0;
   const credentialsFileFound = credentialsConfigured && fs.existsSync(credPath);
 
@@ -101,14 +102,15 @@ async function initFirebaseSafe({ databaseId, env = process.env }) {
     };
   } catch (err) {
     const msg = err?.message || 'Firebase Admin unavailable or missing credentials';
-    console.warn(`[CineVault] Firebase Admin unavailable (${msg}). Running playback API in stateless mode.`);
+    const mode = (credentialsConfigured || requirePlaybackAuth || isProduction) ? 'misconfigured' : 'stateless';
+    console.warn(`[CineVault] Firebase Admin unavailable (${msg}). Mode: ${mode}.`);
     return {
       auth: null,
       db: null,
       firebaseReady: false,
       firebaseStatus: {
         ready: false,
-        mode: credentialsConfigured ? 'misconfigured' : 'stateless',
+        mode,
         projectId: projectId || null,
         databaseId,
         credentialsConfigured,
@@ -186,37 +188,58 @@ export async function createCineVaultBackend(options = {}) {
     maxRequests: Number(env.RATE_LIMIT_AVAILABILITY_MAX_REQUESTS || 60)
   });
 
-  const fb = options.db !== undefined || options.auth !== undefined
-    ? {
-        db: options.db || null,
-        auth: options.auth || null,
-        firebaseReady: Boolean(options.db),
-        firebaseStatus: {
-          ready: Boolean(options.db),
-          mode: options.db ? 'connected' : 'stateless',
-          projectId: projectId || null,
-          databaseId,
-          credentialsConfigured: Boolean(options.db || options.auth),
-          credentialsFileFound: Boolean(options.db || options.auth),
-          error: options.db ? null : 'Injected without Firestore instance'
-        }
+  let fb;
+  if (options.db !== undefined || options.auth !== undefined) {
+    let verified = Boolean(options.db);
+    let verifyError = options.db ? null : 'Injected without Firestore instance';
+    if (options.db && typeof options.db.listCollections === 'function') {
+      try {
+        await options.db.listCollections();
+      } catch (pingErr) {
+        verified = false;
+        verifyError = pingErr?.message || 'Firestore connectivity verification failed';
       }
-    : (options.disableFirebase
-        ? {
-            db: null,
-            auth: null,
-            firebaseReady: false,
-            firebaseStatus: {
-              ready: false,
-              mode: 'stateless',
-              projectId: projectId || null,
-              databaseId,
-              credentialsConfigured: false,
-              credentialsFileFound: false,
-              error: 'Firebase Admin disabled via options'
-            }
-          }
-        : await initFirebaseSafe({ databaseId, env }));
+    }
+    const mode = verified
+      ? 'connected'
+      : options.db
+        ? 'error'
+        : requirePlaybackAuth
+          ? 'misconfigured'
+          : 'stateless';
+    fb = {
+      db: verified ? options.db : null,
+      auth: options.auth || null,
+      firebaseReady: verified,
+      firebaseStatus: {
+        ready: verified,
+        mode,
+        projectId: projectId || null,
+        databaseId,
+        credentialsConfigured: Boolean(options.db || options.auth),
+        credentialsFileFound: Boolean(options.db || options.auth),
+        error: verifyError
+      }
+    };
+  } else if (options.disableFirebase) {
+    const mode = (requirePlaybackAuth && isProduction) ? 'misconfigured' : 'stateless';
+    fb = {
+      db: null,
+      auth: null,
+      firebaseReady: false,
+      firebaseStatus: {
+        ready: false,
+        mode,
+        projectId: projectId || null,
+        databaseId,
+        credentialsConfigured: false,
+        credentialsFileFound: false,
+        error: 'Firebase Admin disabled via options'
+      }
+    };
+  } else {
+    fb = await initFirebaseSafe({ databaseId, env, requirePlaybackAuth });
+  }
 
   let ingestor = options.ingestor || null;
   if (!ingestor && fb.db) {
@@ -389,22 +412,20 @@ export async function createCineVaultBackend(options = {}) {
         let authenticatedUid = '';
         if (requirePlaybackAuth) {
           if (!fb.auth) {
-            if (isProduction || options.requirePlaybackAuth === true) {
-              return sendJson(res, 503, {
-                status: PLAYBACK_STATUS.AUTHENTICATION_REQUIRED,
-                error: 'Firebase Auth is not configured on this server; playback source resolution requires authenticated Firebase Admin.'
-              }, corsHeaders);
-            }
-          } else {
-            const user = await verifyAuthenticatedBearer(req);
-            if (!user) {
-              return sendJson(res, 401, {
-                status: PLAYBACK_STATUS.AUTHENTICATION_REQUIRED,
-                error: 'Valid Firebase ID token is required for playback source resolution.'
-              }, corsHeaders);
-            }
-            authenticatedUid = user.uid || '';
+            // Never fall back to unauthenticated stateless source resolution when REQUIRE_PLAYBACK_AUTH=true.
+            return sendJson(res, 503, {
+              status: PLAYBACK_STATUS.AUTHENTICATION_REQUIRED,
+              error: 'Firebase Auth is not initialized on this server; playback source resolution requires valid Firebase Admin authentication.'
+            }, corsHeaders);
           }
+          const user = await verifyAuthenticatedBearer(req);
+          if (!user) {
+            return sendJson(res, 401, {
+              status: PLAYBACK_STATUS.AUTHENTICATION_REQUIRED,
+              error: 'Valid Firebase ID token is required for playback source resolution.'
+            }, corsHeaders);
+          }
+          authenticatedUid = user.uid || '';
         }
 
         const sourceLimit = sourcesRateLimiter.consume(extractClientKey(req, authenticatedUid));

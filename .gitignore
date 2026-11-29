@@ -14,19 +14,34 @@
 .externalNativeBuild
 .cxx
 local.properties
+
+# Local environment files & secrets (NEVER commit)
 .env
+.env.local
+.env.production
+.env.development
+.env.ec2
 .env.*
 **/.env
 **/.env.*
+
+# Explicitly preserve tracked placeholder templates
 !.env.example
+!backend/.env.ec2.example
+!backend/ingestion-worker/.env.example
 !**/.env.example
 !**/.env.ec2.example
+
+# Service-account JSONs, Firebase Admin credentials, private keys & secret dirs
+secrets/
 **/secrets/
+backend/secrets/
 *firebase-admin*.json
 *firebase-adminsdk*.json
 *service-account*.json
 *service_account*.json
 *.pem
 *.key
+
 debug.keystore
 *-debug.log

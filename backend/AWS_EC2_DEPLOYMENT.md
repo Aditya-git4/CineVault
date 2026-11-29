@@ -88,6 +88,8 @@ cd /opt/cinevault/backend
    ls -la /opt/cinevault/backend/secrets/firebase-admin.json
    ```
 
+> **Bind-Mount Safety:** `docker-compose.ec2.yml` mounts `/opt/cinevault/backend/secrets/firebase-admin.json` with `read_only: true` and `bind.create_host_path: false`. This allows `docker compose -f docker-compose.ec2.yml config` to succeed before setup, while strictly requiring the real JSON file when `cinevault-backend` actually starts (preventing Docker from silently creating an empty directory).
+
 ---
 
 ## 4. Configure `/opt/cinevault/backend/.env`

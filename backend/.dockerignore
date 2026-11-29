@@ -1,0 +1,32 @@
+# Root backend Docker build context exclusions.
+# Prevents secrets, local .env files, service-account JSONs, private keys,
+# git metadata, logs, and local build artefacts from ever entering images.
+.git
+.gitignore
+.env
+.env.*
+!**/.env.example
+!**/.env.ec2.example
+secrets/
+**/secrets/
+*firebase-admin*.json
+*firebase-adminsdk*.json
+*service-account*.json
+*service_account*.json
+*.pem
+*.key
+**/node_modules/
+**/target/
+**/__pycache__/
+*.py[cod]
+.venv/
+venv/
+logs/
+*.log
+tmp/
+*.tmp
+*.swp
+.DS_Store
+coverage/
+dist/
+build/

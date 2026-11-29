@@ -51,8 +51,14 @@ services:
     volumes:
       - cinevault_logs:/var/log/cinevault
       # Read-only host mount kept OUTSIDE Git (gitignored) and Docker build contexts (.dockerignore).
-      # Create `/opt/cinevault/backend/secrets/firebase-admin.json` (`chown 1000:1000 && chmod 400`) on EC2.
-      - ${FIREBASE_SA_HOST_PATH:-/opt/cinevault/backend/secrets/firebase-admin.json}:/run/secrets/firebase-admin.json:ro
+      # `create_host_path: false` lets `docker compose config` succeed before setup, while
+      # requiring `/opt/cinevault/backend/secrets/firebase-admin.json` when starting cinevault-backend.
+      - type: bind
+        source: ${FIREBASE_SA_HOST_PATH:-/opt/cinevault/backend/secrets/firebase-admin.json}
+        target: /run/secrets/firebase-admin.json
+        read_only: true
+        bind:
+          create_host_path: false
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 30s

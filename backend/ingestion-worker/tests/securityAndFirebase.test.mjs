@@ -118,12 +118,11 @@ test('Firebase Admin misconfigured credentials path reports firebaseReady=false 
   }
 });
 
-test('Production mode fails closed with HTTP 503 on /api/playback/sources/* when Firebase Auth is unavailable', async () => {
+test('REQUIRE_PLAYBACK_AUTH=true blocks stateless fallback with HTTP 503 even when NODE_ENV is not production', async () => {
   const mockMovieBox = await createMockMovieBox();
   const backend = await createCineVaultBackend({
     disableFirebase: true,
     env: {
-      NODE_ENV: 'production',
       REQUIRE_PLAYBACK_AUTH: 'true',
       MOVIEBOX_BASE_URL: mockMovieBox.url
     }
@@ -137,7 +136,7 @@ test('Production mode fails closed with HTTP 503 on /api/playback/sources/* when
     );
     assert.equal(availRes.status, 200);
 
-    // Source resolution must fail closed without Firebase Auth in production
+    // Source resolution must fail closed whenever REQUIRE_PLAYBACK_AUTH=true and fb.auth is unavailable
     const srcRes = await fetch(
       `${api.url}/api/playback/sources/tmdb_movie_603?title=The%20Matrix&releaseYear=1999&mediaType=MOVIE`
     );
@@ -147,6 +146,41 @@ test('Production mode fails closed with HTTP 503 on /api/playback/sources/* when
   } finally {
     api.server.close();
     mockMovieBox.server.close();
+  }
+});
+
+test('Health endpoint distinguishes firebase.mode: stateless and error accurately', async () => {
+  // 1. Explicit stateless mode (REQUIRE_PLAYBACK_AUTH=false)
+  const statelessBackend = await createCineVaultBackend({
+    disableFirebase: true,
+    env: { REQUIRE_PLAYBACK_AUTH: 'false' }
+  });
+  const statelessApi = await startServer(statelessBackend.handler);
+
+  // 2. Firestore connectivity error mode (Admin initialized but listCollections throws)
+  const errorBackend = await createCineVaultBackend({
+    db: {
+      async listCollections() {
+        throw new Error('Firestore permission denied or unreachable');
+      }
+    },
+    auth: { async verifyIdToken() { throw new Error('unused'); } },
+    env: { FIREBASE_PROJECT_ID: 'cinevault-error-test' }
+  });
+  const errorApi = await startServer(errorBackend.handler);
+
+  try {
+    const sHealth = await (await fetch(`${statelessApi.url}/health`)).json();
+    assert.equal(sHealth.firebaseReady, false);
+    assert.equal(sHealth.firebase.mode, 'stateless');
+
+    const eHealth = await (await fetch(`${errorApi.url}/health`)).json();
+    assert.equal(eHealth.firebaseReady, false);
+    assert.equal(eHealth.firebase.mode, 'error');
+    assert.match(eHealth.firebase.error, /unreachable/i);
+  } finally {
+    statelessApi.server.close();
+    errorApi.server.close();
   }
 });
 
