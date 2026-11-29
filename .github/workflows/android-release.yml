@@ -26,7 +26,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Resolve release tag
         id: tag_info
@@ -42,11 +42,12 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "Resolved release tag: ${TAG}"
 
-      - name: Validate required signing secrets (fail closed)
+      - name: Validate required signing & Firebase secrets (fail closed)
         env:
           UPLOAD_KEYSTORE_B64: ${{ secrets.CINEVAULT_UPLOAD_KEYSTORE_BASE64 }}
           STORE_PW: ${{ secrets.CINEVAULT_STORE_PASSWORD }}
           KEY_PW: ${{ secrets.CINEVAULT_KEY_PASSWORD }}
+          GOOGLE_SERVICES_B64: ${{ secrets.CINEVAULT_GOOGLE_SERVICES_JSON_BASE64 }}
         run: |
           MISSING=0
           if [ -z "$UPLOAD_KEYSTORE_B64" ]; then
@@ -61,26 +62,50 @@ jobs:
             echo "::error::Missing required GitHub secret: CINEVAULT_KEY_PASSWORD"
             MISSING=1
           fi
+          if [ ! -f app/google-services.json ] && [ -z "$GOOGLE_SERVICES_B64" ]; then
+            echo "::error::Missing Firebase client config: app/google-services.json is not committed and CINEVAULT_GOOGLE_SERVICES_JSON_BASE64 secret is not set."
+            MISSING=1
+          fi
           if [ "$MISSING" -ne 0 ]; then
-            echo "::error::Release aborted to prevent publishing an unsigned APK. Configure the signing secrets in Settings -> Secrets and variables -> Actions (see docs/ANDROID_APK_RELEASE.md)."
+            echo "::error::Release aborted to prevent publishing an unsigned or misconfigured APK. Configure secrets in Settings -> Secrets and variables -> Actions (see docs/ANDROID_APK_RELEASE.md)."
             exit 1
           fi
 
       - name: Set up JDK 21 (Temurin)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '21'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Configure Android SDK (API 36.1 & Build Tools 36.0.0)
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$SDK_ROOT" ]; then
+            echo "::error::Android SDK directory not found at $SDK_ROOT"
+            exit 1
+          fi
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
+
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -maxdepth 3 -name sdkmanager -type f 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -z "$SDKMANAGER" ]; then
+            SDKMANAGER="$SDK_ROOT/tools/bin/sdkmanager"
+          fi
+          echo "Using sdkmanager: $SDKMANAGER"
+
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install \
+            "platform-tools" \
+            "platforms;android-36" \
+            "platforms;android-36.1" \
+            "build-tools;36.0.0"
 
       - name: Set up Gradle & validate wrapper
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
         with:
           validate-wrappers: true
 
-      - name: Decode upload keystore & verify alias
+      - name: Decode upload keystore & prepare debug keystore for tests
         env:
           UPLOAD_KEYSTORE_B64: ${{ secrets.CINEVAULT_UPLOAD_KEYSTORE_BASE64 }}
           STORE_PW: ${{ secrets.CINEVAULT_STORE_PASSWORD }}
@@ -91,26 +116,41 @@ jobs:
           keytool -list -keystore "$KEYSTORE_FILE" -storepass "$STORE_PW" -alias upload >/dev/null
           echo "KEYSTORE_PATH=${KEYSTORE_FILE}" >> "$GITHUB_ENV"
 
-          # Also restore debug keystore if needed by unit test tasks
-          if [ ! -f debug.keystore ] && [ -f debug.keystore.base64 ]; then
-            base64 -d debug.keystore.base64 > debug.keystore
+          if [ ! -f debug.keystore ]; then
+            if [ -f debug.keystore.base64 ]; then
+              base64 -d debug.keystore.base64 > debug.keystore
+            else
+              keytool -genkeypair -v \
+                -keystore debug.keystore \
+                -storetype PKCS12 \
+                -keyalg RSA \
+                -keysize 2048 \
+                -validity 10000 \
+                -alias androiddebugkey \
+                -storepass android \
+                -keypass android \
+                -dname "CN=Android Debug,O=Android,C=US"
+            fi
           fi
 
-      - name: Configure google-services.json
+      - name: Configure & verify google-services.json
         env:
           GOOGLE_SERVICES_B64: ${{ secrets.CINEVAULT_GOOGLE_SERVICES_JSON_BASE64 }}
         run: |
           if [ -n "$GOOGLE_SERVICES_B64" ]; then
-            echo "Applying CINEVAULT_GOOGLE_SERVICES_JSON_BASE64 override to app/google-services.json"
+            echo "Applying CINEVAULT_GOOGLE_SERVICES_JSON_BASE64 to app/google-services.json"
             printf '%s' "$GOOGLE_SERVICES_B64" | tr -d '\n\r ' | base64 -d > app/google-services.json
           fi
-          if [ ! -f app/google-services.json ]; then
-            echo "::error::app/google-services.json is missing. Commit it or set CINEVAULT_GOOGLE_SERVICES_JSON_BASE64."
+          if [ ! -s app/google-services.json ]; then
+            echo "::error::app/google-services.json is missing or empty."
             exit 1
           fi
           grep -q '"package_name": "com.aistudio.cinevault.kmpzqx"' app/google-services.json || {
             echo "::error::app/google-services.json does not contain package_name com.aistudio.cinevault.kmpzqx"
             exit 1
+          }
+          grep -q '"client_type": 3' app/google-services.json || {
+            echo "::warning::No OAuth Web Client (client_type: 3) detected in google-services.json; Google Sign-In may fail unless SHA-1 is registered in Firebase Console."
           }
 
       - name: Run unit tests & build signed release APK
@@ -162,19 +202,19 @@ jobs:
           echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
           echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
 
-      - name: Clean up temporary keystore
+      - name: Clean up temporary keystore & Firebase config
         if: always()
         run: rm -f "${RUNNER_TEMP}/my-upload-key.jks"
 
       - name: Upload signed APK build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: cinevault-signed-release-${{ env.RELEASE_TAG }}
           retention-days: 30
           path: release-artifacts/*
 
       - name: Publish GitHub Release with Signed APK
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           name: CineVault ${{ env.RELEASE_TAG }} (Signed Android APK)

@@ -83,7 +83,7 @@ Click **New repository secret** and add:
 | `CINEVAULT_UPLOAD_KEYSTORE_BASE64` | **Yes** | Exact contents of `keystore.b64` (single line, no extra quotes) |
 | `CINEVAULT_STORE_PASSWORD` | **Yes** | Keystore password chosen during `keytool -genkeypair` |
 | `CINEVAULT_KEY_PASSWORD` | **Yes** | Key password for alias `upload` |
-| `CINEVAULT_GOOGLE_SERVICES_JSON_BASE64` | Optional | Base64-encoded updated `google-services.json` (if not committed directly to `app/google-services.json`) |
+| `CINEVAULT_GOOGLE_SERVICES_JSON_BASE64` | **Yes** (unless `app/google-services.json` is committed) | Base64-encoded updated `google-services.json` downloaded from Firebase Console after adding your release SHA-1 |
 
 Delete the temporary `keystore.b64` file from your computer after saving the secret.
 
