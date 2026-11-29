@@ -195,9 +195,10 @@ fun HomeScreen(
             }
         }
 
-        // Provider Status Hint Banner if TMDB key is not yet configured
+        // Provider Status Hint Banner only if TMDB is neither configured locally nor served via Cloud Backend
         val tmdbCap = capabilities.firstOrNull { it.provider.wireValue == "TMDB" }
         if (tmdbCap != null && !tmdbCap.configured &&
+            !serverConfig.hasAnyCloudBackend &&
             selectedCategory != CatalogueCategory.ANIME
         ) {
             item(key = "provider_hint_banner") {
@@ -304,7 +305,7 @@ fun HomeScreen(
                     item(key = "empty_feed_card") {
                         ServerSetupPromptCard(
                             title = "No ${selectedCategory.label} Titles Yet",
-                            body = "Add TMDB_READ_TOKEN in the AI Studio Secrets panel for Movies, TV Series, Bollywood & K/J/C-Dramas, or switch to Anime to browse AniList immediately.",
+                            body = "Connect your CineVault Cloud Backend in the Server tab to browse live TMDB Movies, TV Series, Bollywood & K/J/C-Dramas, or switch to Anime to browse AniList immediately.",
                             onConfigureClick = onOpenServerSetup,
                             onRetryClick = { viewModel.refreshHomeFeed() },
                             modifier = Modifier.padding(horizontal = 16.dp)
@@ -386,7 +387,7 @@ private fun ProviderStatusStrip(
                 }
             }
             Text(
-                text = "AniList is active right now. Add TMDB_READ_TOKEN in AI Studio Secrets for Hollywood, Bollywood, K/J/C-Dramas & TV, or link MovieBox in Server for streaming.",
+                text = "AniList is active right now. Connect your CineVault Cloud Backend in the Server tab to unlock TMDB Movies, TV Series, Bollywood & K/J/C-Dramas.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

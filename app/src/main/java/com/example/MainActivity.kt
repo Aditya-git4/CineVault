@@ -26,6 +26,7 @@ import com.example.data.model.ServerConfig
 import com.example.data.playback.MovieBoxPlaybackProvider
 import com.example.data.playback.PlaybackRepository
 import com.example.data.provider.AniListProviderAdapter
+import com.example.data.provider.BackendCatalogueClient
 import com.example.data.provider.MovieBoxProviderAdapter
 import com.example.data.provider.TmdbProviderAdapter
 import com.example.data.remote.MovieBoxApiClient
@@ -119,6 +120,7 @@ private fun CineVaultSessionShell(
         isAuthenticated && AdminViewModel.isOwnerAccount(user?.email)
     }
     val latestServerConfigRef = remember { AtomicReference(ServerConfig()) }
+    val sharedBackendCatalogueClient = remember { BackendCatalogueClient(sharedApiClient.okHttpClient) }
 
     val sharedPlaybackRepo = remember(sessionKey) {
         val databaseId = context.applicationContext.getString(R.string.firestore_database_id)
@@ -126,7 +128,8 @@ private fun CineVaultSessionShell(
         PlaybackRepository(
             playbackProvider = MovieBoxPlaybackProvider(sharedApiClient.okHttpClient),
             serverConfigRepository = ServerConfigRepository(context.applicationContext),
-            db = db
+            db = db,
+            backendCatalogueClient = sharedBackendCatalogueClient
         )
     }
 
@@ -140,7 +143,9 @@ private fun CineVaultSessionShell(
             movieBoxProvider = MovieBoxProviderAdapter(
                 apiClient = sharedApiClient,
                 serverConfigProvider = { latestServerConfigRef.get() }
-            )
+            ),
+            backendCatalogueClient = sharedBackendCatalogueClient,
+            serverConfigProvider = { latestServerConfigRef.get() }
         )
     }
 

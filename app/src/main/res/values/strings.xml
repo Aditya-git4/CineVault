@@ -43,6 +43,10 @@
     <string name="library_tab_favorites">Favourites</string>
     <string name="library_tab_ratings">Ratings</string>
     <string name="library_tab_history">History</string>
+    <string name="library_tab_personal">Personal</string>
+    <string name="personal_add_stream">Add Stream</string>
+    <string name="action_watch_trailer">Watch Trailer</string>
+    <string name="section_related_seasons">Related Seasons &amp; Sequels</string>
     <string name="hosting_guide_title">Use Anywhere Hosting Guide</string>
     <string name="player_quality">Quality</string>
     <string name="player_audio">Audio</string>

@@ -4,8 +4,9 @@ const DISCOVER_QUERY = `
 query ($page: Int, $perPage: Int) {
   Page(page: $page, perPage: $perPage) {
     pageInfo { currentPage lastPage hasNextPage }
-    media(type: ANIME, isAdult: false, sort: POPULARITY_DESC) {
+    media(type: ANIME, format_in: [TV, TV_SHORT, MOVIE, SPECIAL, OVA, ONA], isAdult: false, sort: POPULARITY_DESC) {
       id
+      idMal
       title { romaji english native }
       format
       status

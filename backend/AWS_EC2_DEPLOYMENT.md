@@ -233,6 +233,22 @@ Disabled by default. The Rust service **refuses startup** if `TUI_PROVIDER_INTER
 ### 6.3 Other External Upstreams (MX Player, AniFlow, HiAnime)
 Not bundled in this repository. Leave `MXPLAYER_BASE_URL`, `ANIFLOW_BASE_URL`, and `HIANIME_BASE_URL` blank unless you host separate upstream services.
 
+### 6.4 Authorized Personal Media Server (Jellyfin) & User-Owned Streams
+CineVault supports two strictly separated, authorized personal playback modes with **zero EC2 video transcoding** (Android Media3 connects directly to your stream URL):
+
+1. **User-Owned MP4 / HLS / DASH Streams** (`/api/personal-media/*`, Firebase Auth required):
+   - Always available when Firebase Admin is connected.
+   - Add and play your own authorized MP4, HLS (`.m3u8`), or DASH (`.mpd`) streams from the Android **Library → Personal** tab.
+   - Loopback, cloud metadata (`169.254.169.254`), and private LAN URLs are blocked by default (`PERSONAL_MEDIA_ALLOW_PRIVATE_URLS=false`).
+2. **Optional Self-Hosted Jellyfin Server**:
+   - Set in `/opt/cinevault/backend/.env`:
+     ```env
+     JELLYFIN_BASE_URL=https://jellyfin.yourdomain.com
+     JELLYFIN_API_KEY=<jellyfin-api-key>
+     JELLYFIN_USER_ID=<optional-user-id>
+     ```
+   - Restart `cinevault-backend` — Jellyfin automatically matches your owned Movies, TV Episodes, and Anime and appears in `/api/playback/providers` and **Library → Personal**.
+
 ---
 
 ## 7. Optional Future Upgrade — Custom Domain with Caddy (`--profile domain-tls`)
@@ -249,7 +265,14 @@ Once you purchase a domain and point its DNS `A` record (`api.yourdomain.com`) t
 
 ---
 
-## 8. Operations: Updates, Logs & Rollback
+## 8. EC2 `m7i-flex.large` Resource Sizing, Updates & Rollback
+
+### Hardware Fit (`m7i-flex.large`: 2 vCPU, 8 GB RAM, 20 GB `gp3`, Ubuntu 26.04.1 LTS)
+- **RAM footprint:** `cinevault-backend` (~120–250 MB) + `cloudflared` (~35–60 MB) uses **< 5% of 8 GB RAM**, leaving generous headroom for in-memory TMDB/AniList catalogue caching (5 min TTL, capped at 500 entries) and optional upstream containers without swap.
+- **CPU & Disk:** Because **zero video transcoding** and **zero video file storage** run on EC2, 2 vCPU and 20 GB `gp3` are more than sufficient. Periodically prune unused Docker build layers (`docker image prune -f`) to keep disk usage well under 50%.
+- **Network & Direct Delivery:** Video bytes stream directly from authorized CDNs or your personal server to Android Media3, so EC2 egress stays minimal (JSON metadata + stream manifests only).
+
+### Update & Verify After Pushing to `main`
 
 ```bash
 # Pull updates from GitHub main and rebuild
@@ -258,10 +281,16 @@ git fetch origin main && git pull --ff-only origin main
 cd /opt/cinevault/backend
 docker compose -f docker-compose.ec2.yml --profile quick-tunnel up -d --build
 
+# Verify new catalogue and personal media APIs are live
+export TUNNEL_URL="$(docker compose -f docker-compose.ec2.yml --profile quick-tunnel logs cloudflared | grep -Eo 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' | tail -n 1)"
+echo "Quick Tunnel URL: $TUNNEL_URL"
+curl -fsS "$TUNNEL_URL/health" | jq '{status, firebaseReady, catalogueApi, personalMediaApi, metadataProviders}'
+curl -fsS "$TUNNEL_URL/api/catalogue/home?category=ALL" | jq '{category, tmdbConfigured, shelves: (.shelves | map({id, title, count: (.items | length)}))}'
+
 # Tail logs
 docker compose -f docker-compose.ec2.yml --profile quick-tunnel logs -f --tail=100
 
-# Rollback to a previous commit
+# Rollback to a previous commit if anything regresses
 cd /opt/cinevault
 git log --oneline -n 5
 git checkout <PREVIOUS_SHA>

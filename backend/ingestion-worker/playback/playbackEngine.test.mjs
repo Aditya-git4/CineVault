@@ -81,7 +81,9 @@ test('HTTP server exposes /health, /api/playback/health, and /api/playback/provi
     const pRes = await fetch(`${baseUrl}/api/playback/providers`);
     assert.equal(pRes.status, 200);
     const pBody = await pRes.json();
-    assert.equal(pBody.providers.length, 5);
+    assert.equal(pBody.providers.length, 6);
+    const jf = pBody.providers.find((p) => p.id === 'jellyfin');
+    assert.equal(jf.enabled, false);
   });
 });
 

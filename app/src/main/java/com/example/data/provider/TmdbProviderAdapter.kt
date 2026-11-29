@@ -155,7 +155,7 @@ class TmdbProviderAdapter(
 
             val urlBuilder = "$baseUrl/$pathSegment/$numericId".toHttpUrl().newBuilder()
                 .addQueryParameter("language", "en-US")
-                .addQueryParameter("append_to_response", "credits,images,external_ids,recommendations")
+                .addQueryParameter("append_to_response", "credits,videos,images,external_ids,recommendations")
                 .addQueryParameter("include_image_language", "en,null")
             if (auth is TmdbAuth.ApiKey) {
                 urlBuilder.addQueryParameter("api_key", auth.key)
@@ -185,6 +185,33 @@ class TmdbProviderAdapter(
                 detail = detail.copy(seasons = enrichedSeasons)
             }
             detail
+        }
+    }
+
+    suspend fun fetchSeasonEpisodes(
+        tmdbId: String,
+        seasonNumber: Int
+    ): Result<SeasonGroup> = withContext(Dispatchers.IO) {
+        runCatching {
+            val auth = requireConfiguredAuth()
+            val cleanId = tmdbId.removePrefix("tmdb_series_").removePrefix("tmdb_anime_").trim()
+            require(cleanId.all { it.isDigit() } && cleanId.isNotEmpty()) { "Invalid TMDB TV ID: $tmdbId" }
+            val safeSeason = seasonNumber.coerceIn(1, 999)
+            val sUrlBuilder = "$baseUrl/tv/$cleanId/season/$safeSeason".toHttpUrl().newBuilder()
+                .addQueryParameter("language", "en-US")
+            if (auth is TmdbAuth.ApiKey) {
+                sUrlBuilder.addQueryParameter("api_key", auth.key)
+            }
+            val body = executeGet(sUrlBuilder.build().toString(), auth)
+            val root = parseJsonObject(body)
+            SeasonGroup(
+                seasonNumber = safeSeason,
+                label = root.str("name").ifBlank { "Season $safeSeason" },
+                overview = root.str("overview"),
+                posterUrl = tmdbImageUrl(root.str("poster_path"), "w342"),
+                airDate = root.str("air_date"),
+                episodes = parseSeasonEpisodes(body, safeSeason)
+            )
         }
     }
 
@@ -229,19 +256,34 @@ class TmdbProviderAdapter(
         filter: DiscoverFilter
     ): Triple<String, MediaType?, Map<String, String>> {
         val params = mutableMapOf<String, String>()
-        val sortParam = when (filter.sortBy.uppercase()) {
-            "RATING", "SCORE" -> "vote_average.desc"
+        val upperSort = filter.sortBy.uppercase()
+        val sortParam = when (upperSort) {
+            "RATING", "SCORE", "TOP_RATED" -> "vote_average.desc"
             "NEWEST" -> "primary_release_date.desc"
             else -> "popularity.desc"
         }
 
-        if (filter.category == CatalogueCategory.ALL &&
-            filter.genre.isBlank() &&
-            filter.releaseYear == null &&
-            filter.language.isBlank() &&
-            filter.sortBy.equals("TRENDING", ignoreCase = true)
-        ) {
-            return Triple("/trending/all/week", null, emptyMap())
+        val noNarrowFilters = filter.genre.isBlank() && filter.releaseYear == null && filter.language.isBlank()
+        if (noNarrowFilters) {
+            if (filter.category == CatalogueCategory.ALL && upperSort == "TRENDING") {
+                return Triple("/trending/all/week", null, emptyMap())
+            }
+            if (filter.category == CatalogueCategory.MOVIES || filter.mediaType == MediaType.MOVIE) {
+                when (upperSort) {
+                    "TRENDING" -> return Triple("/trending/movie/week", MediaType.MOVIE, emptyMap())
+                    "NOW_PLAYING" -> return Triple("/movie/now_playing", MediaType.MOVIE, emptyMap())
+                    "TOP_RATED" -> return Triple("/movie/top_rated", MediaType.MOVIE, emptyMap())
+                    "UPCOMING" -> return Triple("/movie/upcoming", MediaType.MOVIE, emptyMap())
+                }
+            }
+            if (filter.category == CatalogueCategory.TV_SERIES || filter.mediaType == MediaType.SERIES) {
+                when (upperSort) {
+                    "TRENDING" -> return Triple("/trending/tv/week", MediaType.SERIES, emptyMap())
+                    "AIRING_TODAY" -> return Triple("/tv/airing_today", MediaType.SERIES, emptyMap())
+                    "ON_THE_AIR" -> return Triple("/tv/on_the_air", MediaType.SERIES, emptyMap())
+                    "TOP_RATED" -> return Triple("/tv/top_rated", MediaType.SERIES, emptyMap())
+                }
+            }
         }
 
         val mediaType = when (filter.category) {
@@ -477,6 +519,8 @@ class TmdbProviderAdapter(
             else -> ""
         }
 
+        val (trailerUrl, trailerTitle) = extractYouTubeTrailer(obj.obj("videos")?.arr("results"))
+
         return MediaDetail(
             item = updatedItem,
             durationLabel = durationLabel,
@@ -491,8 +535,33 @@ class TmdbProviderAdapter(
             originalTitle = updatedItem.originalTitle,
             originalLanguage = updatedItem.originalLanguage,
             sourceRatings = updatedItem.sourceRatings,
-            externalIds = updatedIds
+            externalIds = updatedIds,
+            trailerUrl = trailerUrl,
+            trailerTitle = trailerTitle
         )
+    }
+
+    private fun extractYouTubeTrailer(videosArr: JsonArray?): Pair<String, String> {
+        if (videosArr == null || videosArr.isEmpty()) return "" to ""
+        var bestKey = ""
+        var bestName = ""
+        var bestScore = -1
+        for (i in videosArr.indices) {
+            val v = videosArr.objAt(i) ?: continue
+            if (!v.str("site").equals("YouTube", ignoreCase = true)) continue
+            val key = v.str("key").trim()
+            if (!key.matches(Regex("^[A-Za-z0-9_-]{6,24}$"))) continue
+            val type = v.str("type")
+            val official = v.boolVal("official", false)
+            val score = (if (type.equals("Trailer", ignoreCase = true)) 10 else if (type.equals("Teaser", ignoreCase = true)) 5 else 1) +
+                (if (official) 5 else 0)
+            if (score > bestScore) {
+                bestScore = score
+                bestKey = key
+                bestName = v.str("name").ifBlank { "Official Trailer" }
+            }
+        }
+        return if (bestKey.isNotBlank()) "https://www.youtube.com/watch?v=$bestKey" to bestName else "" to ""
     }
 
     internal fun parseSeasonEpisodes(rawJson: String, seasonNumber: Int): List<EpisodeItem> {

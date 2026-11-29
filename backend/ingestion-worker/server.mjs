@@ -8,9 +8,12 @@ import { MXPlayerProvider } from './playback/providers/mxPlayerProvider.mjs';
 import { AniFlowProvider } from './playback/providers/aniFlowProvider.mjs';
 import { HiAnimeProvider } from './playback/providers/hiAnimeProvider.mjs';
 import { TuiProvider } from './playback/providers/tuiProvider.mjs';
+import { JellyfinProvider } from './playback/providers/jellyfinProvider.mjs';
 import { MetadataEnrichmentProvider } from './playback/providers/metadataEnrichmentProvider.mjs';
 import { PlaybackHealthMonitor } from './playback/healthMonitor.mjs';
 import { PlaybackEngine } from './playback/playbackEngine.mjs';
+import { PersonalMediaService } from './playback/personalMediaService.mjs';
+import { CatalogueService } from './catalogue/catalogueService.mjs';
 import { FixedWindowRateLimiter, extractClientKey } from './playback/rateLimiter.mjs';
 import { PLAYBACK_STATUS } from './playback/types.mjs';
 
@@ -130,7 +133,7 @@ function buildCorsHeaders(req, allowedOrigins) {
     'Access-Control-Allow-Origin': origin,
     Vary: 'Origin',
     'Access-Control-Allow-Headers': 'Authorization, Content-Type',
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS'
+    'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS'
   };
 }
 
@@ -143,11 +146,27 @@ function sendJson(res, statusCode, body, extraHeaders = {}) {
   res.end(JSON.stringify(body));
 }
 
-async function readJsonBody(req) {
+async function readJsonBody(req, maxBytes = 32768) {
   const chunks = [];
-  for await (const chunk of req) chunks.push(chunk);
+  let total = 0;
+  for await (const chunk of req) {
+    total += chunk.length;
+    if (total > maxBytes) {
+      const err = new Error('Request body exceeds maximum allowed size.');
+      err.statusCode = 413;
+      throw err;
+    }
+    chunks.push(chunk);
+  }
   const raw = Buffer.concat(chunks).toString('utf8').trim();
-  return raw ? JSON.parse(raw) : {};
+  if (!raw) return {};
+  try {
+    return JSON.parse(raw);
+  } catch {
+    const err = new Error('Invalid JSON payload.');
+    err.statusCode = 400;
+    throw err;
+  }
 }
 
 function extractHintsFromQuery(searchParams) {
@@ -186,6 +205,10 @@ export async function createCineVaultBackend(options = {}) {
   const availabilityRateLimiter = options.availabilityRateLimiter || new FixedWindowRateLimiter({
     windowMs: Number(env.RATE_LIMIT_WINDOW_MS || 60_000),
     maxRequests: Number(env.RATE_LIMIT_AVAILABILITY_MAX_REQUESTS || 60)
+  });
+  const catalogueRateLimiter = options.catalogueRateLimiter || new FixedWindowRateLimiter({
+    windowMs: Number(env.RATE_LIMIT_WINDOW_MS || 60_000),
+    maxRequests: Number(env.RATE_LIMIT_CATALOGUE_MAX_REQUESTS || 120)
   });
 
   let fb;
@@ -279,8 +302,17 @@ export async function createCineVaultBackend(options = {}) {
       internalToken: env.TUI_PROVIDER_INTERNAL_TOKEN || '',
       enabled: String(env.TUI_PROVIDER_ENABLED || '').toLowerCase() === 'true',
       fetchImpl: options.fetchImpl
+    }),
+    new JellyfinProvider({
+      baseUrl: env.JELLYFIN_BASE_URL || '',
+      apiKey: env.JELLYFIN_API_KEY || '',
+      userId: env.JELLYFIN_USER_ID || '',
+      enabled: Boolean((env.JELLYFIN_BASE_URL || '').trim() && (env.JELLYFIN_API_KEY || '').trim()),
+      fetchImpl: options.fetchImpl
     })
   ];
+
+  const jellyfinProvider = providers.find((p) => p.id === 'jellyfin') || null;
 
   const metadataEnrichment = options.metadataEnrichment || new MetadataEnrichmentProvider({
     jikanBaseUrl: env.JIKAN_BASE_URL || 'https://api.jikan.moe/v4',
@@ -294,6 +326,18 @@ export async function createCineVaultBackend(options = {}) {
     idMatcher,
     healthMonitor,
     metadataEnrichment
+  });
+
+  const catalogueService = options.catalogueService || new CatalogueService({
+    env,
+    fetchImpl: options.fetchImpl,
+    jikanBaseUrl: env.JIKAN_BASE_URL || 'https://api.jikan.moe/v4'
+  });
+
+  const personalMediaService = options.personalMediaService || new PersonalMediaService({
+    db: fb.db,
+    jellyfinProvider,
+    allowPrivateUrls: String(env.PERSONAL_MEDIA_ALLOW_PRIVATE_URLS || '').toLowerCase() === 'true'
   });
 
   async function verifyAuthenticatedBearer(req) {
@@ -357,6 +401,8 @@ export async function createCineVaultBackend(options = {}) {
             ...providerMap
           },
           playbackApi: true,
+          catalogueApi: true,
+          personalMediaApi: true,
           activeJob: ingestor?.activeControl || null
         }, corsHeaders);
       }
@@ -383,6 +429,197 @@ export async function createCineVaultBackend(options = {}) {
         return sendJson(res, 200, {
           providers: healthMonitor.getCachedSummary()
         }, corsHeaders);
+      }
+
+      // --- Public Unified Catalogue Routes (TMDB Movies, TMDB TV Series, AniList+Jikan Anime) ---
+      if (req.method === 'GET' && url.pathname.startsWith('/api/catalogue/')) {
+        const catLimit = catalogueRateLimiter.consume(extractClientKey(req));
+        if (!catLimit.allowed) {
+          return sendJson(res, 429, {
+            error: 'Too many catalogue requests. Please slow down.',
+            retryAfterSec: catLimit.retryAfterSec
+          }, { ...corsHeaders, 'Retry-After': String(catLimit.retryAfterSec) });
+        }
+
+        if (url.pathname === '/api/catalogue/home') {
+          const data = await catalogueService.getHomeFeed({
+            category: url.searchParams.get('category') || 'ALL'
+          });
+          return sendJson(res, 200, data, corsHeaders);
+        }
+
+        if (url.pathname === '/api/catalogue/search') {
+          const data = await catalogueService.search({
+            q: url.searchParams.get('q') || '',
+            type: url.searchParams.get('type') || 'ALL',
+            category: url.searchParams.get('category') || 'ALL',
+            genre: url.searchParams.get('genre') || '',
+            year: url.searchParams.get('year') || '',
+            language: url.searchParams.get('language') || '',
+            page: Number(url.searchParams.get('page') || 1)
+          });
+          return sendJson(res, 200, data, corsHeaders);
+        }
+
+        if (url.pathname === '/api/catalogue/movies/genres') {
+          return sendJson(res, 200, { genres: catalogueService.getMovieGenres() }, corsHeaders);
+        }
+
+        if (url.pathname === '/api/catalogue/movies') {
+          if (!catalogueService.isTmdbConfigured) {
+            return sendJson(res, 503, { error: 'TMDB credentials are not configured on this backend.' }, corsHeaders);
+          }
+          const data = await catalogueService.listMovies({
+            feed: url.searchParams.get('feed') || 'popular',
+            genre: url.searchParams.get('genre') || '',
+            year: url.searchParams.get('year') || '',
+            language: url.searchParams.get('language') || '',
+            page: Number(url.searchParams.get('page') || 1)
+          });
+          return sendJson(res, 200, data, corsHeaders);
+        }
+
+        const movieDetailMatch = url.pathname.match(/^\/api\/catalogue\/movies\/([^/]+)$/);
+        if (movieDetailMatch) {
+          if (!catalogueService.isTmdbConfigured) {
+            return sendJson(res, 503, { error: 'TMDB credentials are not configured on this backend.' }, corsHeaders);
+          }
+          try {
+            const detail = await catalogueService.getMovieDetail(decodeURIComponent(movieDetailMatch[1]));
+            return sendJson(res, 200, detail, corsHeaders);
+          } catch (err) {
+            const status = /Invalid/i.test(err?.message || '') ? 400 : 404;
+            return sendJson(res, status, { error: err?.message || 'Movie not found.' }, corsHeaders);
+          }
+        }
+
+        if (url.pathname === '/api/catalogue/tv/genres') {
+          return sendJson(res, 200, { genres: catalogueService.getTvGenres() }, corsHeaders);
+        }
+
+        if (url.pathname === '/api/catalogue/tv') {
+          if (!catalogueService.isTmdbConfigured) {
+            return sendJson(res, 503, { error: 'TMDB credentials are not configured on this backend.' }, corsHeaders);
+          }
+          const data = await catalogueService.listTvSeries({
+            feed: url.searchParams.get('feed') || 'popular',
+            genre: url.searchParams.get('genre') || '',
+            year: url.searchParams.get('year') || '',
+            language: url.searchParams.get('language') || '',
+            originCountry: url.searchParams.get('originCountry') || '',
+            excludeGenres: url.searchParams.get('excludeGenres') || '',
+            page: Number(url.searchParams.get('page') || 1)
+          });
+          return sendJson(res, 200, data, corsHeaders);
+        }
+
+        const tvSeasonMatch = url.pathname.match(/^\/api\/catalogue\/tv\/([^/]+)\/season\/(\d+)$/);
+        if (tvSeasonMatch) {
+          if (!catalogueService.isTmdbConfigured) {
+            return sendJson(res, 503, { error: 'TMDB credentials are not configured on this backend.' }, corsHeaders);
+          }
+          try {
+            const seasonData = await catalogueService.getTvSeasonEpisodes(
+              decodeURIComponent(tvSeasonMatch[1]),
+              Number(tvSeasonMatch[2])
+            );
+            return sendJson(res, 200, seasonData, corsHeaders);
+          } catch (err) {
+            const status = /Invalid/i.test(err?.message || '') ? 400 : 404;
+            return sendJson(res, status, { error: err?.message || 'TV season not found.' }, corsHeaders);
+          }
+        }
+
+        const tvDetailMatch = url.pathname.match(/^\/api\/catalogue\/tv\/([^/]+)$/);
+        if (tvDetailMatch) {
+          if (!catalogueService.isTmdbConfigured) {
+            return sendJson(res, 503, { error: 'TMDB credentials are not configured on this backend.' }, corsHeaders);
+          }
+          try {
+            const detail = await catalogueService.getTvDetail(decodeURIComponent(tvDetailMatch[1]));
+            return sendJson(res, 200, detail, corsHeaders);
+          } catch (err) {
+            const status = /Invalid/i.test(err?.message || '') ? 400 : 404;
+            return sendJson(res, status, { error: err?.message || 'TV series not found.' }, corsHeaders);
+          }
+        }
+
+        if (url.pathname === '/api/catalogue/anime') {
+          const data = await catalogueService.listAnime({
+            feed: url.searchParams.get('feed') || 'trending',
+            genre: url.searchParams.get('genre') || '',
+            year: url.searchParams.get('year') || '',
+            season: url.searchParams.get('season') || '',
+            page: Number(url.searchParams.get('page') || 1)
+          });
+          return sendJson(res, 200, data, corsHeaders);
+        }
+
+        const animeDetailMatch = url.pathname.match(/^\/api\/catalogue\/anime\/([^/]+)$/);
+        if (animeDetailMatch) {
+          try {
+            const detail = await catalogueService.getAnimeDetail(decodeURIComponent(animeDetailMatch[1]));
+            return sendJson(res, 200, detail, corsHeaders);
+          } catch (err) {
+            const status = /Invalid/i.test(err?.message || '') ? 400 : 404;
+            return sendJson(res, status, { error: err?.message || 'Anime not found.' }, corsHeaders);
+          }
+        }
+      }
+
+      // --- Authenticated Personal Media Routes (User-Owned Streams & Authorized Jellyfin) ---
+      if (url.pathname.startsWith('/api/personal-media/')) {
+        if (!fb.auth) {
+          return sendJson(res, 503, {
+            status: PLAYBACK_STATUS.AUTHENTICATION_REQUIRED,
+            error: 'Firebase Auth is not initialized on this server; personal media requires valid Firebase authentication.'
+          }, corsHeaders);
+        }
+        const user = await verifyAuthenticatedBearer(req);
+        if (!user || !user.uid) {
+          return sendJson(res, 401, {
+            status: PLAYBACK_STATUS.AUTHENTICATION_REQUIRED,
+            error: 'Valid Firebase ID token is required for personal media access.'
+          }, corsHeaders);
+        }
+
+        const pmLimit = sourcesRateLimiter.consume(extractClientKey(req, user.uid));
+        if (!pmLimit.allowed) {
+          return sendJson(res, 429, {
+            error: 'Too many personal media requests. Please wait before retrying.',
+            retryAfterSec: pmLimit.retryAfterSec
+          }, { ...corsHeaders, 'Retry-After': String(pmLimit.retryAfterSec) });
+        }
+
+        if (req.method === 'GET' && url.pathname === '/api/personal-media/items') {
+          const data = await personalMediaService.listItems(user.uid);
+          return sendJson(res, 200, data, corsHeaders);
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/personal-media/items') {
+          const body = await readJsonBody(req, 32768);
+          const result = await personalMediaService.addItem(user.uid, body);
+          return sendJson(res, result.status || (result.ok ? 201 : 400), result, corsHeaders);
+        }
+
+        const pmDeleteMatch = url.pathname.match(/^\/api\/personal-media\/items\/([^/]+)$/);
+        if (req.method === 'DELETE' && pmDeleteMatch) {
+          const itemId = decodeURIComponent(pmDeleteMatch[1]);
+          const result = await personalMediaService.deleteItem(user.uid, itemId);
+          return sendJson(res, result.status || (result.ok ? 200 : 400), result, corsHeaders);
+        }
+
+        const pmSourceMatch = url.pathname.match(/^\/api\/personal-media\/sources\/([^/]+)$/);
+        if (req.method === 'GET' && pmSourceMatch) {
+          const itemId = decodeURIComponent(pmSourceMatch[1]);
+          const outcome = await personalMediaService.resolveSource(user.uid, itemId);
+          const statusCode = outcome.status === PLAYBACK_STATUS.AVAILABLE
+            ? 200
+            : outcome.status === PLAYBACK_STATUS.PROVIDER_UNAVAILABLE
+              ? 503
+              : 404;
+          return sendJson(res, statusCode, outcome, corsHeaders);
+        }
       }
 
       if (req.method === 'GET' && url.pathname.startsWith('/api/playback/availability/')) {
@@ -632,7 +869,8 @@ export async function createCineVaultBackend(options = {}) {
 
       return sendJson(res, 404, { error: 'Not found' }, corsHeaders);
     } catch (err) {
-      return sendJson(res, 500, { error: err?.message || 'Internal server error' });
+      const status = Number(err?.statusCode) || 500;
+      return sendJson(res, status, { error: err?.message || 'Internal server error' });
     }
   }
 
@@ -643,7 +881,9 @@ export async function createCineVaultBackend(options = {}) {
     healthMonitor,
     providers,
     idMatcher,
-    metadataEnrichment
+    metadataEnrichment,
+    catalogueService,
+    personalMediaService
   };
 }
 

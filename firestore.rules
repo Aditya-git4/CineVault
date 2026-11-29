@@ -346,6 +346,34 @@ service cloud.firestore {
              data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
 
+    function isValidPersonalMediaItem(data, userId) {
+      return data.keys().hasAll([
+               'userId', 'title', 'mediaType', 'streamUrl', 'subtitleUrl',
+               'subtitleLabel', 'posterUrl', 'format', 'notes', 'headers',
+               'createdAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'userId', 'title', 'mediaType', 'streamUrl', 'subtitleUrl',
+               'subtitleLabel', 'posterUrl', 'format', 'notes', 'headers',
+               'createdAt', 'updatedAt'
+             ]) &&
+             data.userId is string && data.userId == userId && data.userId == request.auth.uid &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+             isValidMediaType(data.mediaType) &&
+             data.streamUrl is string && data.streamUrl.size() >= 8 && data.streamUrl.size() <= 2000 &&
+             data.streamUrl.matches('^https?://.*') &&
+             data.subtitleUrl is string && data.subtitleUrl.size() <= 2000 &&
+             (data.subtitleUrl == '' || data.subtitleUrl.matches('^https?://.*')) &&
+             data.subtitleLabel is string && data.subtitleLabel.size() <= 80 &&
+             data.posterUrl is string && data.posterUrl.size() <= 2000 &&
+             (data.posterUrl == '' || data.posterUrl.matches('^https?://.*')) &&
+             data.format is string && data.format.size() <= 24 &&
+             data.notes is string && data.notes.size() <= 500 &&
+             data.headers is map && data.headers.size() <= 10 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
     // --- Centralized Public Catalogue Rules (Public Read-Only for Guests & Users, Owner/Admin Write) ---
     match /media/{mediaId} {
       allow list: if true;
@@ -530,6 +558,25 @@ service cloud.firestore {
                        incoming().createdAt == existing().createdAt &&
                        incoming().diff(existing()).affectedKeys().hasOnly([
                          'title', 'posterUrl', 'mediaType', 'personalRating', 'note', 'updatedAt'
+                       ]);
+    }
+
+    match /users/{userId}/personalMedia/{itemId} {
+      allow list: if isOwner(userId);
+      allow get, delete: if isOwner(userId) && isValidId(itemId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(itemId) &&
+                       isValidPersonalMediaItem(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+                       isValidId(itemId) &&
+                       isValidPersonalMediaItem(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'title', 'mediaType', 'streamUrl', 'subtitleUrl',
+                         'subtitleLabel', 'posterUrl', 'format', 'notes', 'headers', 'updatedAt'
                        ]);
     }
   }

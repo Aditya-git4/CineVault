@@ -50,9 +50,10 @@ class AniListProviderAdapter(
         page: Int
     ): Result<PagedMediaResult> = withContext(Dispatchers.IO) {
         runCatching {
-            val sort = when (filter.sortBy.uppercase()) {
+            val upperSort = filter.sortBy.uppercase()
+            val sort = when (upperSort) {
                 "TRENDING" -> "TRENDING_DESC"
-                "RATING", "SCORE" -> "SCORE_DESC"
+                "RATING", "SCORE", "TOP_RATED" -> "SCORE_DESC"
                 else -> "POPULARITY_DESC"
             }
             val variables = buildJsonObject {
@@ -60,7 +61,23 @@ class AniListProviderAdapter(
                 put("perPage", 20)
                 put("sort", buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive(sort)) })
                 if (filter.genre.isNotBlank()) put("genre", filter.genre.trim())
-                if (filter.releaseYear != null && filter.releaseYear in 1950..2100) {
+                if (upperSort == "SEASONAL") {
+                    val cal = java.util.Calendar.getInstance()
+                    val month = cal.get(java.util.Calendar.MONTH)
+                    val curSeason = when (month) {
+                        in 0..2 -> "WINTER"
+                        in 3..5 -> "SPRING"
+                        in 6..8 -> "SUMMER"
+                        else -> "FALL"
+                    }
+                    put("season", curSeason)
+                    put("seasonYear", filter.releaseYear ?: cal.get(java.util.Calendar.YEAR))
+                } else if (upperSort == "UPCOMING") {
+                    put("status", "NOT_YET_RELEASED")
+                    if (filter.releaseYear != null && filter.releaseYear in 1950..2100) {
+                        put("seasonYear", filter.releaseYear)
+                    }
+                } else if (filter.releaseYear != null && filter.releaseYear in 1950..2100) {
                     put("seasonYear", filter.releaseYear)
                 }
             }
@@ -176,6 +193,7 @@ class AniListProviderAdapter(
 
         val credits = mutableListOf<CreditItem>()
         val castNames = mutableListOf<String>()
+        var hasEnglishDub = false
 
         val charEdges = mediaObj.obj("characters")?.arr("edges")
         if (charEdges != null) {
@@ -186,6 +204,8 @@ class AniListProviderAdapter(
                 if (charName.isBlank()) continue
                 val roleLabel = edge.str("role", "CHARACTER")
                 val vaArr = edge.arr("voiceActors")
+                val dubArr = edge.arr("dubActors")
+                if (dubArr != null && dubArr.isNotEmpty()) hasEnglishDub = true
                 val vaName = vaArr?.objAt(0)?.obj("name")?.str("full").orEmpty().trim()
                 val subRole = if (vaName.isNotBlank()) "VA: $vaName ($roleLabel)" else roleLabel
                 val img = node.obj("image")?.str("medium").orEmpty()
@@ -248,6 +268,21 @@ class AniListProviderAdapter(
             emptyList()
         }
 
+        val relatedSeasons = mutableListOf<MediaItem>()
+        val relEdges = mediaObj.obj("relations")?.arr("edges")
+        if (relEdges != null) {
+            val allowedRelTypes = setOf("PREQUEL", "SEQUEL", "SIDE_STORY", "PARENT", "ALTERNATIVE", "SUMMARY")
+            for (i in relEdges.indices) {
+                val edge = relEdges.objAt(i) ?: continue
+                val relType = edge.str("relationType").uppercase()
+                if (relType !in allowedRelTypes) continue
+                val node = edge.obj("node") ?: continue
+                parseMediaSummary(node)?.let { parsed ->
+                    relatedSeasons.add(parsed.copy(qualityBadge = relType.replace("_", " ")))
+                }
+            }
+        }
+
         val related = mutableListOf<MediaItem>()
         val recNodes = mediaObj.obj("recommendations")?.arr("nodes")
         if (recNodes != null) {
@@ -256,6 +291,14 @@ class AniListProviderAdapter(
                 parseMediaSummary(rec)?.let { related.add(it) }
             }
         }
+
+        val trailerObj = mediaObj.obj("trailer")
+        val trailerSite = trailerObj?.str("site").orEmpty().lowercase()
+        val trailerId = trailerObj?.str("id").orEmpty().trim()
+        val trailerUrl = if (trailerSite == "youtube" && trailerId.matches(Regex("^[A-Za-z0-9_-]{6,24}$"))) {
+            "https://www.youtube.com/watch?v=$trailerId"
+        } else ""
+        val trailerTitle = if (trailerUrl.isNotBlank()) "Official Trailer" else ""
 
         val images = buildList {
             if (summary.posterUrl.isNotBlank()) {
@@ -282,12 +325,20 @@ class AniListProviderAdapter(
             images = images,
             seasons = seasons,
             related = related.distinctBy { it.subjectId }.take(12),
+            relatedSeasons = relatedSeasons.distinctBy { it.subjectId }.take(12),
             studios = summary.studios,
             status = summary.status,
             originalTitle = summary.originalTitle,
             originalLanguage = summary.originalLanguage,
             sourceRatings = summary.sourceRatings,
-            externalIds = summary.externalIds
+            externalIds = summary.externalIds,
+            trailerUrl = trailerUrl,
+            trailerTitle = trailerTitle,
+            audioAvailabilityHint = if (hasEnglishDub) {
+                "Sub & English Dub metadata available"
+            } else {
+                "Japanese (Sub) metadata available"
+            }
         )
     }
 
@@ -347,10 +398,15 @@ class AniListProviderAdapter(
         }
 
         val cleanDesc = cleanHtml(obj.str("description"))
-        val format = obj.str("format")
+        val format = obj.str("format").uppercase()
+        // Strictly exclude non-anime formats (MUSIC PVs, MANGA, NOVEL, ONE_SHOT, game promos)
+        if (format.isNotBlank() && format !in ALLOWED_ANIME_FORMATS) {
+            return null
+        }
         val status = obj.str("status")
         val countryCode = obj.str("countryOfOrigin", "JP")
         val runtime = obj.intVal("duration", 0).coerceAtLeast(0)
+        val malId = obj.intVal("idMal", 0).takeIf { it > 0 }?.toString().orEmpty()
 
         return MediaItem(
             subjectId = "anilist_anime_$idStr",
@@ -383,7 +439,7 @@ class AniListProviderAdapter(
             popularity = popularity,
             category = CatalogueCategory.ANIME,
             primaryProvider = ProviderId.ANILIST,
-            externalIds = ExternalIdSet(anilistId = idStr),
+            externalIds = ExternalIdSet(anilistId = idStr, malId = malId),
             sourceRatings = SourceRatings(anilist = ratingTen)
         )
     }
@@ -405,9 +461,11 @@ class AniListProviderAdapter(
     companion object {
         const val ANILIST_GRAPHQL_URL = "https://graphql.anilist.co"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private val ALLOWED_ANIME_FORMATS = setOf("TV", "TV_SHORT", "MOVIE", "SPECIAL", "OVA", "ONA")
 
         private const val SUMMARY_FIELDS = """
             id
+            idMal
             title { romaji english native }
             format
             status
@@ -422,14 +480,15 @@ class AniListProviderAdapter(
             popularity
             coverImage { extraLarge large }
             bannerImage
+            trailer { id site }
             studios(isMain: true) { nodes { name } }
         """
 
         private const val DISCOVER_QUERY = """
-            query (${'$'}page: Int, ${'$'}perPage: Int, ${'$'}sort: [MediaSort], ${'$'}genre: String, ${'$'}seasonYear: Int) {
+            query (${'$'}page: Int, ${'$'}perPage: Int, ${'$'}sort: [MediaSort], ${'$'}genre: String, ${'$'}seasonYear: Int, ${'$'}season: MediaSeason, ${'$'}status: MediaStatus) {
               Page(page: ${'$'}page, perPage: ${'$'}perPage) {
                 pageInfo { currentPage lastPage hasNextPage }
-                media(type: ANIME, isAdult: false, sort: ${'$'}sort, genre: ${'$'}genre, seasonYear: ${'$'}seasonYear) {
+                media(type: ANIME, format_in: [TV, TV_SHORT, MOVIE, SPECIAL, OVA, ONA], isAdult: false, sort: ${'$'}sort, genre: ${'$'}genre, seasonYear: ${'$'}seasonYear, season: ${'$'}season, status: ${'$'}status) {
                   $SUMMARY_FIELDS
                 }
               }
@@ -440,7 +499,7 @@ class AniListProviderAdapter(
             query (${'$'}search: String, ${'$'}page: Int, ${'$'}perPage: Int, ${'$'}genre: String, ${'$'}seasonYear: Int) {
               Page(page: ${'$'}page, perPage: ${'$'}perPage) {
                 pageInfo { currentPage lastPage hasNextPage }
-                media(type: ANIME, isAdult: false, search: ${'$'}search, sort: POPULARITY_DESC, genre: ${'$'}genre, seasonYear: ${'$'}seasonYear) {
+                media(type: ANIME, format_in: [TV, TV_SHORT, MOVIE, SPECIAL, OVA, ONA], isAdult: false, search: ${'$'}search, sort: [SEARCH_MATCH, POPULARITY_DESC], genre: ${'$'}genre, seasonYear: ${'$'}seasonYear) {
                   $SUMMARY_FIELDS
                 }
               }
@@ -456,12 +515,21 @@ class AniListProviderAdapter(
                     role
                     node { name { full } image { medium } }
                     voiceActors(language: JAPANESE, sort: RELEVANCE) { name { full } }
+                    dubActors: voiceActors(language: ENGLISH, sort: RELEVANCE) { name { full } }
                   }
                 }
                 staff(sort: RELEVANCE, perPage: 8) {
                   edges {
                     role
                     node { name { full } image { medium } }
+                  }
+                }
+                relations {
+                  edges {
+                    relationType
+                    node {
+                      $SUMMARY_FIELDS
+                    }
                   }
                 }
                 recommendations(sort: RATING_DESC, perPage: 10) {

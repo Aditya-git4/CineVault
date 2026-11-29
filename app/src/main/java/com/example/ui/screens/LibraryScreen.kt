@@ -26,6 +26,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Login
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.CheckCircle
@@ -36,7 +37,10 @@ import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.StarBorder
+import androidx.compose.material.icons.filled.VideoLibrary
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -47,9 +51,12 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -70,6 +77,8 @@ import com.example.R
 import com.example.data.model.FavoriteEntry
 import com.example.data.model.MediaItem
 import com.example.data.model.MediaType
+import com.example.data.model.PersonalMediaItem
+import com.example.data.model.PersonalMediaLibrary
 import com.example.data.model.UserReviewEntry
 import com.example.data.model.WatchProgressEntry
 import com.example.data.model.WatchlistEntry
@@ -85,6 +94,7 @@ fun LibraryScreen(
     isAuthenticated: Boolean,
     onOpenDetail: (MediaItem) -> Unit,
     onResumePlay: (WatchProgressEntry) -> Unit,
+    onPlayPersonalMedia: (PersonalMediaItem) -> Unit = {},
     onTriggerGoogleSignIn: (
         onSuccess: () -> Unit,
         onError: (String) -> Unit,
@@ -104,13 +114,21 @@ fun LibraryScreen(
     val favoritesState by viewModel.favoritesState.collectAsStateWithLifecycle()
     val reviewsState by viewModel.reviewsState.collectAsStateWithLifecycle()
     val progressState by viewModel.watchProgressState.collectAsStateWithLifecycle()
+    val personalMediaState by viewModel.personalMediaState.collectAsStateWithLifecycle()
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+
+    LaunchedEffect(selectedTab) {
+        if (selectedTab == 4) {
+            viewModel.refreshPersonalMedia()
+        }
+    }
 
     val tabs = listOf(
         stringResource(R.string.library_tab_watchlist),
         stringResource(R.string.library_tab_favorites),
         stringResource(R.string.library_tab_ratings),
-        stringResource(R.string.library_tab_history)
+        stringResource(R.string.library_tab_history),
+        stringResource(R.string.library_tab_personal)
     )
 
     Column(
@@ -191,11 +209,25 @@ fun LibraryScreen(
                 onOpenDetail = onOpenDetail,
                 onRemove = { viewModel.deleteUserReview(it.id, it.title) }
             )
-            else -> HistoryTabContent(
+            3 -> HistoryTabContent(
                 state = progressState,
                 onOpenDetail = onOpenDetail,
                 onResumePlay = onResumePlay,
                 onRemove = { viewModel.removeWatchProgress(it.id, it.title) }
+            )
+            else -> PersonalMediaTabContent(
+                state = personalMediaState,
+                onRefresh = { viewModel.refreshPersonalMedia() },
+                onPlay = onPlayPersonalMedia,
+                onAddStream = { title, type, streamUrl, subtitleUrl ->
+                    viewModel.addPersonalMedia(
+                        title = title,
+                        mediaType = type,
+                        streamUrl = streamUrl,
+                        subtitleUrl = subtitleUrl
+                    )
+                },
+                onDelete = { item -> viewModel.deletePersonalMedia(item.id, item.title) }
             )
         }
     }
@@ -513,6 +545,254 @@ private fun HistoryTabContent(
             }
         }
     }
+}
+
+@Composable
+private fun PersonalMediaTabContent(
+    state: UiState<PersonalMediaLibrary>,
+    onRefresh: () -> Unit,
+    onPlay: (PersonalMediaItem) -> Unit,
+    onAddStream: (title: String, mediaType: MediaType, streamUrl: String, subtitleUrl: String) -> Unit,
+    onDelete: (PersonalMediaItem) -> Unit
+) {
+    var showAddDialog by remember { mutableStateOf(false) }
+
+    Column(
+        modifier = Modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Button(
+                onClick = { showAddDialog = true },
+                shape = MaterialTheme.shapes.medium,
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp)
+                    .testTag("library_add_personal_stream_button")
+            ) {
+                Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(stringResource(R.string.personal_add_stream))
+            }
+            OutlinedButton(
+                onClick = onRefresh,
+                shape = MaterialTheme.shapes.medium,
+                modifier = Modifier
+                    .height(48.dp)
+                    .testTag("library_refresh_personal_button")
+            ) {
+                Icon(Icons.Filled.Refresh, contentDescription = "Refresh personal media", modifier = Modifier.size(18.dp))
+            }
+        }
+
+        when (state) {
+            UiState.Loading -> LoadingBox()
+            is UiState.Error -> EmptyLibraryNotice(
+                Icons.Filled.VideoLibrary,
+                "Personal Media Unavailable",
+                state.message
+            )
+            is UiState.Success -> {
+                val library = state.data
+                if (library.jellyfinConfigured) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.45f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Jellyfin Personal Server connected — authorized streams ready for Media3 playback.",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                        )
+                    }
+                }
+
+                if (library.items.isEmpty()) {
+                    EmptyLibraryNotice(
+                        Icons.Filled.VideoLibrary,
+                        "No Personal Streams Yet",
+                        "Tap Add Stream to register your own legal MP4, HLS (.m3u8), or DASH (.mpd) URLs, or connect a self-hosted Jellyfin server on your backend."
+                    )
+                } else {
+                    LazyColumn(
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        contentPadding = PaddingValues(bottom = 28.dp)
+                    ) {
+                        items(library.items, key = { it.id }) { entry ->
+                            Surface(
+                                shape = MaterialTheme.shapes.medium,
+                                color = MaterialTheme.colorScheme.surfaceContainer,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.medium)
+                                    .clip(MaterialTheme.shapes.medium)
+                                    .clickable { onPlay(entry) }
+                                    .testTag("personal_item_${entry.id}")
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(MaterialTheme.colorScheme.primaryContainer),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.PlayArrow,
+                                            contentDescription = "Play ${entry.title}",
+                                            tint = MaterialTheme.colorScheme.onPrimaryContainer
+                                        )
+                                    }
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = entry.title,
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Spacer(modifier = Modifier.height(4.dp))
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            MediaTypePill(mediaType = entry.mediaType)
+                                            Text(
+                                                text = if (entry.sourceKind == "JELLYFIN") "Jellyfin" else entry.format,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                        }
+                                        if (entry.notes.isNotBlank()) {
+                                            Spacer(modifier = Modifier.height(2.dp))
+                                            Text(
+                                                text = entry.notes,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                    if (entry.sourceKind == "USER_URL") {
+                                        IconButton(
+                                            onClick = { onDelete(entry) },
+                                            modifier = Modifier.testTag("delete_personal_${entry.id}")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Filled.DeleteOutline,
+                                                contentDescription = "Delete ${entry.title}",
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showAddDialog) {
+        AddPersonalStreamDialog(
+            onDismiss = { showAddDialog = false },
+            onSave = { title, type, streamUrl, subtitleUrl ->
+                onAddStream(title, type, streamUrl, subtitleUrl)
+                showAddDialog = false
+            }
+        )
+    }
+}
+
+@Composable
+private fun AddPersonalStreamDialog(
+    onDismiss: () -> Unit,
+    onSave: (title: String, mediaType: MediaType, streamUrl: String, subtitleUrl: String) -> Unit
+) {
+    var title by remember { mutableStateOf("") }
+    var streamUrl by remember { mutableStateOf("") }
+    var subtitleUrl by remember { mutableStateOf("") }
+    var selectedType by remember { mutableStateOf(MediaType.MOVIE) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.personal_add_stream)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Register an authorized MP4, HLS (.m3u8), or DASH (.mpd) stream stored privately in your Firebase-authenticated account.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = title,
+                    onValueChange = { title = it },
+                    label = { Text("Title") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("personal_title_input")
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(MediaType.MOVIE, MediaType.SERIES, MediaType.ANIME).forEach { type ->
+                        FilterChip(
+                            selected = selectedType == type,
+                            onClick = { selectedType = type },
+                            label = { Text(type.label) }
+                        )
+                    }
+                }
+                OutlinedTextField(
+                    value = streamUrl,
+                    onValueChange = { streamUrl = it },
+                    label = { Text("Stream URL (https://…)") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("personal_url_input")
+                )
+                OutlinedTextField(
+                    value = subtitleUrl,
+                    onValueChange = { subtitleUrl = it },
+                    label = { Text("Subtitle URL (optional .vtt/.srt)") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("personal_subtitle_input")
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSave(title, selectedType, streamUrl, subtitleUrl) },
+                enabled = title.isNotBlank() && streamUrl.isNotBlank(),
+                modifier = Modifier
+                    .height(48.dp)
+                    .testTag("personal_save_button")
+            ) {
+                Text("Save Stream")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, modifier = Modifier.height(48.dp)) {
+                Text("Cancel")
+            }
+        }
+    )
 }
 
 @Composable

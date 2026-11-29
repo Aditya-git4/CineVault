@@ -250,13 +250,45 @@ data class MediaDetail(
     val images: List<MediaImageItem> = emptyList(),
     val seasons: List<SeasonGroup> = emptyList(),
     val related: List<MediaItem> = emptyList(),
+    val relatedSeasons: List<MediaItem> = emptyList(),
     val studios: List<String> = emptyList(),
     val status: String = "",
     val originalTitle: String = "",
     val originalLanguage: String = "",
     val sourceRatings: SourceRatings = SourceRatings(),
     val externalIds: ExternalIdSet = ExternalIdSet(),
-    val completenessScore: Int = 0
+    val completenessScore: Int = 0,
+    val trailerUrl: String = "",
+    val trailerTitle: String = "",
+    val audioAvailabilityHint: String = ""
+)
+
+data class PersonalMediaItem(
+    val id: String,
+    val sourceKind: String = "USER_URL", // USER_URL or JELLYFIN
+    val title: String,
+    val mediaType: MediaType = MediaType.MOVIE,
+    val streamUrl: String = "",
+    val subtitleUrl: String = "",
+    val subtitleLabel: String = "",
+    val posterUrl: String = "",
+    val format: String = "AUTO",
+    val notes: String = "",
+    val headers: Map<String, String> = emptyMap()
+) {
+    fun toMediaItem(): MediaItem = MediaItem(
+        subjectId = id,
+        title = title,
+        posterUrl = posterUrl,
+        backdropUrl = posterUrl,
+        mediaType = mediaType,
+        qualityBadge = if (sourceKind == "JELLYFIN") "Jellyfin" else format
+    )
+}
+
+data class PersonalMediaLibrary(
+    val items: List<PersonalMediaItem> = emptyList(),
+    val jellyfinConfigured: Boolean = false
 )
 
 data class StreamSource(

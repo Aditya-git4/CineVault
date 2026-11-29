@@ -6,8 +6,11 @@ import com.example.data.model.FirestoreIdUtils
 import com.example.data.model.MediaDetail
 import com.example.data.model.MediaItem
 import com.example.data.model.MediaType
+import com.example.data.model.PersonalMediaItem
+import com.example.data.model.PersonalMediaLibrary
 import com.example.data.model.ServerConfig
 import com.example.data.model.StreamRoutingMode
+import com.example.data.provider.BackendCatalogueClient
 import com.example.data.repository.ServerConfigRepository
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
@@ -21,7 +24,7 @@ import java.util.concurrent.ConcurrentHashMap
 /**
  * Coordinates external ID mapping (TMDB/AniList -> MovieBox subject ID),
  * real playback availability checks, fresh on-demand stream URL resolution,
- * and optional Cloud Playback API / Firestore stable mapping caching.
+ * personal media stream management, and optional Cloud Playback API / Firestore stable mapping caching.
  *
  * INVARIANTS:
  * - Never sends a TMDB or AniList ID directly to a MovieBox playback endpoint.
@@ -33,7 +36,8 @@ class PlaybackRepository(
     private val serverConfigRepository: ServerConfigRepository? = null,
     private val db: FirebaseFirestore? = null,
     private val ownerEmail: String = "jaiswaladitya880@gmail.com",
-    private val idTokenProvider: (suspend (forceRefresh: Boolean) -> String?)? = null
+    private val idTokenProvider: (suspend (forceRefresh: Boolean) -> String?)? = null,
+    private val backendCatalogueClient: BackendCatalogueClient? = null
 ) {
     private val confirmedMappings = ConcurrentHashMap<String, MovieBoxMappingMatch>()
 
@@ -260,6 +264,12 @@ class PlaybackRepository(
         configOverride: ServerConfig? = null
     ): MovieBoxPlaybackProvider.StreamResolutionOutcome {
         val config = configOverride ?: serverConfigRepository?.configFlow?.first() ?: ServerConfig()
+
+        // Personal Media (user-owned MP4/HLS/DASH streams or authorized Jellyfin library items)
+        if (canonicalMediaId.startsWith("pm_") || canonicalMediaId.startsWith("jellyfin_")) {
+            return resolvePersonalMediaSources(canonicalMediaId, config)
+        }
+
         val cachedMbId = movieboxSubjectIdHint.ifBlank { confirmedMappings[canonicalMediaId]?.movieboxSubjectId.orEmpty() }
 
         if (config.hasAnyCloudBackend) {
@@ -338,6 +348,104 @@ class PlaybackRepository(
         config: ServerConfig,
         overrideMode: StreamRoutingMode? = null
     ): String = playbackProvider.applyRoutingMode(source, config, overrideMode)
+
+    // --- Authenticated Personal Media (User-Owned Streams & Authorized Jellyfin) ---
+
+    suspend fun resolvePersonalMediaSources(
+        itemId: String,
+        configOverride: ServerConfig? = null
+    ): MovieBoxPlaybackProvider.StreamResolutionOutcome {
+        val client = backendCatalogueClient ?: return MovieBoxPlaybackProvider.StreamResolutionOutcome(
+            state = PlaybackAvailabilityState.PROVIDER_UNAVAILABLE,
+            message = "Personal media client is not initialized."
+        )
+        val config = configOverride ?: serverConfigRepository?.configFlow?.first() ?: ServerConfig()
+        val workerUrls = config.workerCandidateUrls
+        var token = getOptionalFirebaseIdToken(forceRefresh = false)
+        var outcome = client.resolvePersonalMediaSources(workerUrls, token, itemId)
+        if (outcome.state == PlaybackAvailabilityState.AUTHENTICATION_REQUIRED) {
+            val refreshed = getOptionalFirebaseIdToken(forceRefresh = true)
+            if (!refreshed.isNullOrBlank() && refreshed != token) {
+                token = refreshed
+                outcome = client.resolvePersonalMediaSources(workerUrls, token, itemId)
+            }
+        }
+        return outcome
+    }
+
+    suspend fun listPersonalMedia(configOverride: ServerConfig? = null): Result<PersonalMediaLibrary> {
+        val client = backendCatalogueClient
+            ?: return Result.failure(IllegalStateException("Personal media client unavailable."))
+        val config = configOverride ?: serverConfigRepository?.configFlow?.first() ?: ServerConfig()
+        val workerUrls = config.workerCandidateUrls
+        if (workerUrls.isEmpty()) {
+            return Result.failure(IllegalStateException("Configure your Cloud Playback API URL in the Server tab first."))
+        }
+        return executeWithTokenRefresh { token ->
+            client.listPersonalMedia(workerUrls, token)
+        }
+    }
+
+    suspend fun addPersonalMedia(
+        title: String,
+        mediaType: MediaType,
+        streamUrl: String,
+        subtitleUrl: String = "",
+        posterUrl: String = "",
+        notes: String = "",
+        configOverride: ServerConfig? = null
+    ): Result<PersonalMediaItem> {
+        val client = backendCatalogueClient
+            ?: return Result.failure(IllegalStateException("Personal media client unavailable."))
+        val config = configOverride ?: serverConfigRepository?.configFlow?.first() ?: ServerConfig()
+        val workerUrls = config.workerCandidateUrls
+        if (workerUrls.isEmpty()) {
+            return Result.failure(IllegalStateException("Configure your Cloud Playback API URL in the Server tab first."))
+        }
+        return executeWithTokenRefresh { token ->
+            client.addPersonalMedia(
+                workerUrls = workerUrls,
+                firebaseIdToken = token,
+                title = title,
+                mediaType = mediaType,
+                streamUrl = streamUrl,
+                subtitleUrl = subtitleUrl,
+                posterUrl = posterUrl,
+                notes = notes
+            )
+        }
+    }
+
+    suspend fun deletePersonalMedia(
+        itemId: String,
+        configOverride: ServerConfig? = null
+    ): Result<Unit> {
+        val client = backendCatalogueClient
+            ?: return Result.failure(IllegalStateException("Personal media client unavailable."))
+        val config = configOverride ?: serverConfigRepository?.configFlow?.first() ?: ServerConfig()
+        val workerUrls = config.workerCandidateUrls
+        if (workerUrls.isEmpty()) {
+            return Result.failure(IllegalStateException("Configure your Cloud Playback API URL in the Server tab first."))
+        }
+        return executeWithTokenRefresh { token ->
+            client.deletePersonalMedia(workerUrls, token, itemId)
+        }
+    }
+
+    private suspend fun <T> executeWithTokenRefresh(block: suspend (token: String) -> Result<T>): Result<T> {
+        val firstToken = getOptionalFirebaseIdToken(forceRefresh = false).orEmpty()
+        if (firstToken.isBlank()) {
+            return Result.failure(IllegalStateException("Sign in with Google to use Personal Media."))
+        }
+        val firstRes = block(firstToken)
+        if (firstRes.isFailure && firstRes.exceptionOrNull() is BackendCatalogueClient.BackendAuthException) {
+            val refreshed = getOptionalFirebaseIdToken(forceRefresh = true).orEmpty()
+            if (refreshed.isNotBlank() && refreshed != firstToken) {
+                return block(refreshed)
+            }
+        }
+        return firstRes
+    }
 
     // --- External ID Mapping Resolution & Persistence ---
 

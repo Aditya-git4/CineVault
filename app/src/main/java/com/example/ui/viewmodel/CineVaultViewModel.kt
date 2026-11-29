@@ -12,6 +12,8 @@ import com.example.data.model.HomeFeed
 import com.example.data.model.MediaDetail
 import com.example.data.model.MediaItem
 import com.example.data.model.MediaType
+import com.example.data.model.PersonalMediaItem
+import com.example.data.model.PersonalMediaLibrary
 import com.example.data.model.ProviderCapability
 import com.example.data.model.ServerConfig
 import com.example.data.model.ServerDiagnostics
@@ -156,6 +158,14 @@ class CineVaultViewModel(
     private val _detailState = MutableStateFlow<DetailUiState>(DetailUiState.Loading)
     val detailState: StateFlow<DetailUiState> = _detailState.asStateFlow()
 
+    private val _loadingSeasonNumber = MutableStateFlow<Int?>(null)
+    val loadingSeasonNumber: StateFlow<Int?> = _loadingSeasonNumber.asStateFlow()
+
+    private val _personalMediaState = MutableStateFlow<UiState<PersonalMediaLibrary>>(
+        UiState.Success(PersonalMediaLibrary())
+    )
+    val personalMediaState: StateFlow<UiState<PersonalMediaLibrary>> = _personalMediaState.asStateFlow()
+
     private val _playbackAvailability = MutableStateFlow<PlaybackAvailabilityResult?>(null)
     val playbackAvailability: StateFlow<PlaybackAvailabilityResult?> = _playbackAvailability.asStateFlow()
 
@@ -210,15 +220,19 @@ class CineVaultViewModel(
         viewModelScope.launch {
             var lastCheckedPair = ""
             serverConfigRepository.configFlow.collectLatest { cfg ->
-                _providerCapabilities.value = catalogueRepository.getProviderCapabilities()
+                _providerCapabilities.value = catalogueRepository.getProviderCapabilities(cfg)
                 val pairKey = "${cfg.normalizedWorkerBaseUrl}|${cfg.normalizedSecondaryWorkerBaseUrl}"
                 if (cfg.hasAnyCloudBackend && pairKey != lastCheckedPair) {
                     lastCheckedPair = pairKey
+                    refreshHomeFeed(overrideConfig = cfg)
                     _backendHealth.value = playbackRepository.checkBackendHealthWithFailover(
                         primaryWorkerUrl = cfg.normalizedWorkerBaseUrl,
                         secondaryWorkerUrl = cfg.normalizedSecondaryWorkerBaseUrl,
                         authToken = cfg.authToken
                     )
+                    if (isAuthenticated) {
+                        refreshPersonalMedia(overrideConfig = cfg)
+                    }
                 } else if (!cfg.hasAnyCloudBackend) {
                     lastCheckedPair = ""
                 }
@@ -241,10 +255,14 @@ class CineVaultViewModel(
     fun refreshHomeFeed(overrideConfig: ServerConfig? = null) {
         homeJob?.cancel()
         homeJob = viewModelScope.launch {
+            val activeCfg = overrideConfig ?: serverConfig.value
             _homeState.value = HomeContentState.Loading
-            _providerCapabilities.value = catalogueRepository.getProviderCapabilities()
+            _providerCapabilities.value = catalogueRepository.getProviderCapabilities(activeCfg)
             try {
-                val (hero, shelves) = catalogueRepository.loadDiscoveryShelves(_selectedCategory.value)
+                val (hero, shelves) = catalogueRepository.loadDiscoveryShelves(
+                    selectedCategory = _selectedCategory.value,
+                    configOverride = activeCfg
+                )
                 hero?.let { cacheMediaItem(it) }
                 shelves.forEach { shelf -> shelf.items.forEach { cacheMediaItem(it) } }
                 _homeState.value = HomeContentState.Loaded(HomeFeed(hero = hero, shelves = shelves))
@@ -369,31 +387,11 @@ class CineVaultViewModel(
         }
 
         try {
+            val activeCfg = serverConfig.value
             val paged = if (st.query.isBlank()) {
-                // Filter-only browse mode across Cloud Catalogue + AniList/TMDB
-                val cloud = if (page == 1) catalogueRepository.queryCloudCatalogue(filter, limitCount = 40) else emptyList()
-                val live = if (filter.category == CatalogueCategory.ANIME || filter.mediaType == MediaType.ANIME) {
-                    catalogueRepository.aniListProvider.discover(filter, page).getOrNull()
-                } else if (catalogueRepository.tmdbProvider.isConfigured()) {
-                    catalogueRepository.tmdbProvider.discover(filter, page).getOrNull()
-                } else {
-                    catalogueRepository.aniListProvider.discover(filter, page).getOrNull()
-                }
-                val combined = cloud + live?.items.orEmpty()
-                val (deduped, suppressed) = com.example.data.merge.MetadataMatcher.deduplicateLiveItems(combined)
-                com.example.data.model.PagedMediaResult(
-                    items = deduped,
-                    page = page,
-                    hasNextPage = live?.hasNextPage == true,
-                    totalPages = live?.totalPages ?: 1,
-                    sourceLabel = listOfNotNull(
-                        if (cloud.isNotEmpty()) "Catalogue" else null,
-                        live?.sourceLabel?.takeIf { it.isNotBlank() }
-                    ).joinToString(" • "),
-                    duplicatesSuppressed = suppressed
-                )
+                catalogueRepository.browseByFilter(filter, page, configOverride = activeCfg)
             } else {
-                catalogueRepository.unifiedSearch(st.query, filter, page)
+                catalogueRepository.unifiedSearch(st.query, filter, page, configOverride = activeCfg)
             }
 
             paged.items.forEach { cacheMediaItem(it) }
@@ -441,6 +439,7 @@ class CineVaultViewModel(
                 .onSuccess { detail ->
                     cacheMediaItem(detail.item)
                     detail.related.forEach { cacheMediaItem(it) }
+                    detail.relatedSeasons.forEach { cacheMediaItem(it) }
                     _detailState.value = DetailUiState.Loaded(detail)
                     checkPlaybackAvailability(detail)
                 }
@@ -451,6 +450,38 @@ class CineVaultViewModel(
                         fallbackItem = cached
                     )
                 }
+        }
+    }
+
+    fun loadSeasonEpisodes(seasonNumber: Int) {
+        val loaded = (_detailState.value as? DetailUiState.Loaded)?.detail ?: return
+        if (loaded.item.mediaType != MediaType.SERIES) return
+        val tmdbId = loaded.externalIds.tmdbId
+            .ifBlank { loaded.item.externalIds.tmdbId }
+            .ifBlank { loaded.item.subjectId.removePrefix("tmdb_series_").takeIf { it.all(Char::isDigit) }.orEmpty() }
+        if (tmdbId.isBlank()) return
+        if (_loadingSeasonNumber.value == seasonNumber) return
+
+        viewModelScope.launch {
+            _loadingSeasonNumber.value = seasonNumber
+            try {
+                catalogueRepository.loadTvSeasonEpisodes(
+                    tmdbId = tmdbId,
+                    seasonNumber = seasonNumber,
+                    configOverride = serverConfig.value
+                ).onSuccess { fetchedSeason ->
+                    val currentLoaded = _detailState.value as? DetailUiState.Loaded ?: return@onSuccess
+                    if (currentLoaded.detail.item.subjectId != loaded.item.subjectId) return@onSuccess
+                    val updatedSeasons = currentLoaded.detail.seasons.map { existing ->
+                        if (existing.seasonNumber == seasonNumber) fetchedSeason else existing
+                    }
+                    _detailState.value = DetailUiState.Loaded(currentLoaded.detail.copy(seasons = updatedSeasons))
+                }
+            } finally {
+                if (_loadingSeasonNumber.value == seasonNumber) {
+                    _loadingSeasonNumber.value = null
+                }
+            }
         }
     }
 
@@ -626,6 +657,95 @@ class CineVaultViewModel(
             libraryRepository.removeWatchProgress(uid, progressDocId)
                 .onSuccess { _snackbarMessages.tryEmit("Removed \"$title\" from Watch History") }
                 .onFailure { err -> _snackbarMessages.tryEmit(err.localizedMessage ?: "Remove failed") }
+        }
+    }
+
+    // --- Authorized Personal Media Library (User Streams & Self-Hosted Jellyfin) ---
+
+    fun refreshPersonalMedia(overrideConfig: ServerConfig? = null) {
+        if (!isAuthenticated) {
+            _personalMediaState.value = UiState.Success(PersonalMediaLibrary())
+            return
+        }
+        val cfg = overrideConfig ?: serverConfig.value
+        if (!cfg.hasAnyCloudBackend) {
+            _personalMediaState.value = UiState.Error(
+                "Connect your CineVault Cloud Backend in the Server tab to manage Personal Media."
+            )
+            return
+        }
+        viewModelScope.launch {
+            _personalMediaState.value = UiState.Loading
+            playbackRepository.listPersonalMedia(configOverride = cfg)
+                .onSuccess { lib ->
+                    lib.items.forEach { cacheMediaItem(it.toMediaItem()) }
+                    _personalMediaState.value = UiState.Success(lib)
+                }
+                .onFailure { err ->
+                    _personalMediaState.value = UiState.Error(
+                        err.localizedMessage ?: "Could not load Personal Media library."
+                    )
+                }
+        }
+    }
+
+    fun addPersonalMedia(
+        title: String,
+        mediaType: MediaType,
+        streamUrl: String,
+        subtitleUrl: String = "",
+        posterUrl: String = "",
+        notes: String = ""
+    ) {
+        if (!isAuthenticated) {
+            _authPromptRequests.tryEmit("add personal media streams to your private library")
+            return
+        }
+        val cleanTitle = title.trim()
+        val cleanUrl = streamUrl.trim()
+        if (cleanTitle.isBlank()) {
+            _snackbarMessages.tryEmit("Please enter a title.")
+            return
+        }
+        if (!cleanUrl.startsWith("http://", ignoreCase = true) &&
+            !cleanUrl.startsWith("https://", ignoreCase = true)
+        ) {
+            _snackbarMessages.tryEmit("Stream URL must start with http:// or https://")
+            return
+        }
+        viewModelScope.launch {
+            playbackRepository.addPersonalMedia(
+                title = cleanTitle,
+                mediaType = mediaType,
+                streamUrl = cleanUrl,
+                subtitleUrl = subtitleUrl.trim(),
+                posterUrl = posterUrl.trim(),
+                notes = notes.trim(),
+                configOverride = serverConfig.value
+            ).onSuccess { created ->
+                cacheMediaItem(created.toMediaItem())
+                _snackbarMessages.tryEmit("Added \"${created.title}\" to Personal Media")
+                refreshPersonalMedia()
+            }.onFailure { err ->
+                _snackbarMessages.tryEmit(err.localizedMessage ?: "Failed to add stream")
+            }
+        }
+    }
+
+    fun deletePersonalMedia(itemId: String, title: String) {
+        if (!isAuthenticated) {
+            _authPromptRequests.tryEmit("manage your Personal Media library")
+            return
+        }
+        viewModelScope.launch {
+            playbackRepository.deletePersonalMedia(itemId, configOverride = serverConfig.value)
+                .onSuccess {
+                    _snackbarMessages.tryEmit("Removed \"$title\" from Personal Media")
+                    refreshPersonalMedia()
+                }
+                .onFailure { err ->
+                    _snackbarMessages.tryEmit(err.localizedMessage ?: "Could not delete item")
+                }
         }
     }
 

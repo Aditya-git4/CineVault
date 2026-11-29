@@ -41,6 +41,7 @@ import androidx.compose.material.icons.filled.Hd
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.OndemandVideo
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
@@ -74,6 +75,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -121,6 +123,7 @@ fun DetailScreen(
     val favoritesState by viewModel.favoritesState.collectAsStateWithLifecycle()
     val reviewsState by viewModel.reviewsState.collectAsStateWithLifecycle()
     val progressState by viewModel.watchProgressState.collectAsStateWithLifecycle()
+    val loadingSeasonNumber by viewModel.loadingSeasonNumber.collectAsStateWithLifecycle()
 
     LaunchedEffect(subjectId) {
         viewModel.loadMediaDetail(subjectId)
@@ -241,7 +244,9 @@ fun DetailScreen(
                     onRecheckAvailability = { viewModel.recheckPlaybackAvailability() },
                     onOpenServerSetup = onOpenServerSetup,
                     onOpenDetail = onOpenDetail,
-                    onPlay = onPlay
+                    onPlay = onPlay,
+                    loadingSeasonNumber = loadingSeasonNumber,
+                    onLoadSeasonEpisodes = { seasonNum -> viewModel.loadSeasonEpisodes(seasonNum) }
                 )
 
                 if (showRatingDialog && isAuthenticated) {
@@ -294,9 +299,12 @@ private fun DetailContent(
     onRecheckAvailability: () -> Unit,
     onOpenServerSetup: () -> Unit,
     onOpenDetail: (MediaItem) -> Unit,
-    onPlay: (MediaItem, String, Int, Int, String, Int, Long) -> Unit
+    onPlay: (MediaItem, String, Int, Int, String, Int, Long) -> Unit,
+    loadingSeasonNumber: Int? = null,
+    onLoadSeasonEpisodes: (Int) -> Unit = {}
 ) {
     val item = detail.item
+    val uriHandler = LocalUriHandler.current
     val canStream = availability.isPlayable
     val resolvedMbId = availability.movieboxSubjectId
     var selectedSeasonIndex by rememberSaveable(item.subjectId) { mutableIntStateOf(0) }
@@ -513,6 +521,29 @@ private fun DetailContent(
                         )
                     }
                 }
+
+                if (detail.trailerUrl.startsWith("https://", ignoreCase = true)) {
+                    OutlinedButton(
+                        onClick = { runCatching { uriHandler.openUri(detail.trailerUrl) } },
+                        shape = MaterialTheme.shapes.medium,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("detail_trailer_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.OndemandVideo,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = detail.trailerTitle.ifBlank { stringResource(R.string.action_watch_trailer) },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
             }
         }
 
@@ -621,6 +652,14 @@ private fun DetailContent(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
+
+                    if (detail.audioAvailabilityHint.isNotBlank()) {
+                        Text(
+                            text = detail.audioAvailabilityHint,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
             }
         }
@@ -660,7 +699,15 @@ private fun DetailContent(
                             val season = detail.seasons[index]
                             FilterChip(
                                 selected = index == selectedSeasonIndex,
-                                onClick = { selectedSeasonIndex = index },
+                                onClick = {
+                                    selectedSeasonIndex = index
+                                    val needsLazyLoad = item.mediaType == MediaType.SERIES &&
+                                        (season.episodes.isEmpty() ||
+                                            season.episodes.all { it.overview.isBlank() && it.thumbnailUrl.isBlank() })
+                                    if (needsLazyLoad) {
+                                        onLoadSeasonEpisodes(season.seasonNumber)
+                                    }
+                                },
                                 label = { Text(season.label) },
                                 colors = FilterChipDefaults.filterChipColors(
                                     selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
@@ -669,6 +716,14 @@ private fun DetailContent(
                                 modifier = Modifier.testTag("season_chip_${season.seasonNumber}")
                             )
                         }
+                    }
+                    if (activeSeason != null && loadingSeasonNumber == activeSeason.seasonNumber) {
+                        LinearProgressIndicator(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp),
+                            color = MaterialTheme.colorScheme.primary
+                        )
                     }
                 }
             }
@@ -701,6 +756,23 @@ private fun DetailContent(
                             }
                         }
                     )
+                }
+            }
+        }
+
+        // Related Seasons / Sequels / Prequels (Anime franchise links)
+        if (detail.relatedSeasons.isNotEmpty()) {
+            item(key = "related_seasons") {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    SectionHeader(title = stringResource(R.string.section_related_seasons))
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        items(detail.relatedSeasons, key = { "rel_season_${it.subjectId}" }) { rel ->
+                            PosterCard(item = rel, onClick = { onOpenDetail(rel) })
+                        }
+                    }
                 }
             }
         }

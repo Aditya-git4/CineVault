@@ -27,7 +27,9 @@ import com.example.data.model.PagedMediaResult
 import com.example.data.model.ProviderCapability
 import com.example.data.model.ProviderId
 import com.example.data.model.SeasonGroup
+import com.example.data.model.ServerConfig
 import com.example.data.provider.AniListProviderAdapter
+import com.example.data.provider.BackendCatalogueClient
 import com.example.data.provider.MetadataProvider
 import com.example.data.provider.MovieBoxProviderAdapter
 import com.example.data.provider.TmdbProviderAdapter
@@ -60,7 +62,9 @@ class CatalogueRepository(
     private val db: FirebaseFirestore,
     val aniListProvider: AniListProviderAdapter,
     val tmdbProvider: TmdbProviderAdapter,
-    val movieBoxProvider: MovieBoxProviderAdapter
+    val movieBoxProvider: MovieBoxProviderAdapter,
+    val backendCatalogueClient: BackendCatalogueClient? = null,
+    private val serverConfigProvider: () -> ServerConfig = { ServerConfig() }
 ) {
     fun providerFor(id: ProviderId): MetadataProvider = when (id) {
         ProviderId.ANILIST -> aniListProvider
@@ -68,11 +72,28 @@ class CatalogueRepository(
         ProviderId.MOVIEBOX -> movieBoxProvider
     }
 
-    fun getProviderCapabilities(): List<ProviderCapability> = listOf(
-        aniListProvider.capability,
-        tmdbProvider.capability,
-        movieBoxProvider.capability
-    )
+    private fun activeWorkerUrls(): List<String> =
+        if (backendCatalogueClient != null) serverConfigProvider().workerCandidateUrls else emptyList()
+
+    fun getProviderCapabilities(configOverride: ServerConfig? = null): List<ProviderCapability> {
+        val tmdbCap = tmdbProvider.capability
+        val workerUrls = if (backendCatalogueClient != null) {
+            (configOverride ?: serverConfigProvider()).workerCandidateUrls
+        } else emptyList()
+        val effectiveTmdbCap = if (!tmdbCap.configured && workerUrls.isNotEmpty()) {
+            tmdbCap.copy(
+                configured = true,
+                statusDetail = "Active via Cloud Backend (TMDB credentials secured server-side)"
+            )
+        } else {
+            tmdbCap
+        }
+        return listOf(
+            aniListProvider.capability,
+            effectiveTmdbCap,
+            movieBoxProvider.capability
+        )
+    }
 
     // --- Cloud Catalogue Read Operations ---
 
@@ -128,13 +149,74 @@ class CatalogueRepository(
 
     /**
      * Multi-provider + Cloud Catalogue unified discovery shelves for the Home screen.
-     * Never invents mock data: pulls real Cloud Firestore catalogue records + live AniList + TMDB (when configured) + MovieBox (when configured).
+     * Never invents mock data: prefers the connected CineVault Cloud Backend `/api/catalogue/home`
+     * (so TMDB Movies & TV Series work on physical phones without baking API keys into APKs),
+     * combining with Firestore `/media` and falling back cleanly to direct AniList/TMDB adapters.
      */
-    suspend fun loadDiscoveryShelves(selectedCategory: CatalogueCategory): Pair<MediaItem?, List<MediaShelf>> =
+    suspend fun loadDiscoveryShelves(
+        selectedCategory: CatalogueCategory,
+        configOverride: ServerConfig? = null
+    ): Pair<MediaItem?, List<MediaShelf>> =
         coroutineScope {
+            val workerUrls = if (backendCatalogueClient != null) {
+                (configOverride ?: serverConfigProvider()).workerCandidateUrls
+            } else emptyList()
+
             val cloudDeferred = async {
                 queryCloudCatalogue(DiscoverFilter(category = selectedCategory), limitCount = 40)
             }
+            val movieBoxDeferred = async {
+                if (movieBoxProvider.isConfigured() &&
+                    (selectedCategory == CatalogueCategory.ALL ||
+                        selectedCategory == CatalogueCategory.MOVIES ||
+                        selectedCategory == CatalogueCategory.TV_SERIES)
+                ) {
+                    movieBoxProvider.discover(DiscoverFilter(category = selectedCategory), page = 1)
+                        .getOrNull()?.items.orEmpty()
+                } else emptyList()
+            }
+
+            if (workerUrls.isNotEmpty() && backendCatalogueClient != null) {
+                val backendResult = backendCatalogueClient.fetchHomeFeed(workerUrls, selectedCategory).getOrNull()
+                if (backendResult != null && backendResult.second.isNotEmpty()) {
+                    val cloudItems = cloudDeferred.await()
+                    val mbItems = movieBoxDeferred.await()
+                    val shelves = mutableListOf<MediaShelf>()
+                    if (cloudItems.isNotEmpty()) {
+                        val shelfTitle = if (selectedCategory == CatalogueCategory.ALL) {
+                            "Your Cloud Catalogue"
+                        } else {
+                            "In Your Vault — ${selectedCategory.label}"
+                        }
+                        shelves.add(
+                            MediaShelf(
+                                id = "cloud_${selectedCategory.wireValue.lowercase()}",
+                                title = shelfTitle,
+                                subtitle = "${cloudItems.size} synced title(s) in Firestore",
+                                sourceBadge = "Firestore",
+                                items = cloudItems
+                            )
+                        )
+                    }
+                    shelves.addAll(backendResult.second)
+                    if (mbItems.isNotEmpty()) {
+                        shelves.add(
+                            MediaShelf(
+                                id = "moviebox_feed",
+                                title = "Streamable on MovieBox",
+                                subtitle = "Connected FastAPI server",
+                                sourceBadge = "MovieBox",
+                                items = mbItems
+                            )
+                        )
+                    }
+                    val hero = backendResult.first
+                        ?: shelves.firstOrNull()?.items?.firstOrNull { it.backdropUrl.isNotBlank() }
+                        ?: shelves.firstOrNull()?.items?.firstOrNull()
+                    return@coroutineScope hero to shelves
+                }
+            }
+
             val anilistTrendingDeferred = async {
                 if (selectedCategory == CatalogueCategory.ALL ||
                     selectedCategory == CatalogueCategory.ANIME ||
@@ -181,17 +263,6 @@ class CatalogueRepository(
                     }.map { it.await() }
                 } else emptyList()
             }
-            val movieBoxDeferred = async {
-                if (movieBoxProvider.isConfigured() &&
-                    (selectedCategory == CatalogueCategory.ALL ||
-                        selectedCategory == CatalogueCategory.MOVIES ||
-                        selectedCategory == CatalogueCategory.TV_SERIES)
-                ) {
-                    movieBoxProvider.discover(DiscoverFilter(category = selectedCategory), page = 1)
-                        .getOrNull()?.items.orEmpty()
-                } else emptyList()
-            }
-
             val cloudItems = cloudDeferred.await()
             val aniTrending = anilistTrendingDeferred.await()
             val aniTop = anilistTopDeferred.await()
@@ -295,35 +366,146 @@ class CatalogueRepository(
         }
 
     /**
+     * Filter-only browse mode (empty query text) across Cloud Backend, Firestore, and direct providers.
+     * Strictly preserves Movie vs TV Series vs Anime separation (never substitutes Anime when Movie/TV was requested).
+     */
+    suspend fun browseByFilter(
+        filter: DiscoverFilter,
+        page: Int = 1,
+        configOverride: ServerConfig? = null
+    ): PagedMediaResult = coroutineScope {
+        val workerUrls = if (backendCatalogueClient != null) {
+            (configOverride ?: serverConfigProvider()).workerCandidateUrls
+        } else emptyList()
+
+        val cloudDeferred = async {
+            if (page == 1) queryCloudCatalogue(filter, limitCount = 40) else emptyList()
+        }
+
+        if (workerUrls.isNotEmpty() && backendCatalogueClient != null) {
+            val backendPaged = backendCatalogueClient.search(workerUrls, "", filter, page).getOrNull()
+            if (backendPaged != null) {
+                val cloud = cloudDeferred.await()
+                val combined = (cloud + backendPaged.items).filter { matchesMediaItemFilter(it, filter) }
+                val (deduped, suppressed) = MetadataMatcher.deduplicateLiveItems(combined)
+                val sources = listOfNotNull(
+                    if (cloud.isNotEmpty()) "Catalogue" else null,
+                    backendPaged.sourceLabel.takeIf { it.isNotBlank() }
+                ).joinToString(" • ")
+                return@coroutineScope PagedMediaResult(
+                    items = deduped,
+                    page = page,
+                    hasNextPage = backendPaged.hasNextPage,
+                    totalPages = backendPaged.totalPages,
+                    sourceLabel = sources,
+                    duplicatesSuppressed = suppressed + backendPaged.duplicatesSuppressed
+                )
+            }
+        }
+
+        val cloud = cloudDeferred.await()
+        val wantsAnime = filter.category == CatalogueCategory.ANIME || filter.mediaType == MediaType.ANIME
+        val wantsMoviesOrSeries = filter.mediaType == MediaType.MOVIE ||
+            filter.mediaType == MediaType.SERIES ||
+            filter.category in setOf(
+                CatalogueCategory.MOVIES,
+                CatalogueCategory.TV_SERIES,
+                CatalogueCategory.BOLLYWOOD,
+                CatalogueCategory.KDRAMA,
+                CatalogueCategory.JDRAMA,
+                CatalogueCategory.CDRAMA,
+                CatalogueCategory.DOCUMENTARY,
+                CatalogueCategory.INTERNATIONAL
+            )
+
+        val live = when {
+            wantsAnime -> aniListProvider.discover(filter, page).getOrNull()
+            tmdbProvider.isConfigured() -> tmdbProvider.discover(filter, page).getOrNull()
+            !wantsMoviesOrSeries -> aniListProvider.discover(filter, page).getOrNull()
+            else -> null
+        }
+        val combined = (cloud + live?.items.orEmpty()).filter { matchesMediaItemFilter(it, filter) }
+        val (deduped, suppressed) = MetadataMatcher.deduplicateLiveItems(combined)
+        PagedMediaResult(
+            items = deduped,
+            page = page,
+            hasNextPage = live?.hasNextPage == true,
+            totalPages = live?.totalPages ?: 1,
+            sourceLabel = listOfNotNull(
+                if (cloud.isNotEmpty()) "Catalogue" else null,
+                live?.sourceLabel?.takeIf { it.isNotBlank() }
+            ).joinToString(" • "),
+            duplicatesSuppressed = suppressed
+        )
+    }
+
+    /**
      * Unified multi-provider + Cloud Catalogue search with category, genre, year, language filters,
      * duplicate suppression, and pagination.
      */
     suspend fun unifiedSearch(
         query: String,
         filter: DiscoverFilter,
-        page: Int = 1
+        page: Int = 1,
+        configOverride: ServerConfig? = null
     ): PagedMediaResult = coroutineScope {
+        val workerUrls = if (backendCatalogueClient != null) {
+            (configOverride ?: serverConfigProvider()).workerCandidateUrls
+        } else emptyList()
+
         val cloudDeferred = async {
             if (page == 1) queryCloudCatalogue(filter, queryText = query, limitCount = 30) else emptyList()
         }
+        val movieBoxDeferred = async {
+            if (page == 1 && movieBoxProvider.isConfigured()) {
+                movieBoxProvider.search(query, filter, page).getOrNull()
+            } else null
+        }
+
+        if (workerUrls.isNotEmpty() && backendCatalogueClient != null) {
+            val backendRes = backendCatalogueClient.search(workerUrls, query, filter, page).getOrNull()
+            if (backendRes != null) {
+                val cloudItems = cloudDeferred.await()
+                val mbRes = movieBoxDeferred.await()
+                val combined = buildList {
+                    addAll(cloudItems)
+                    addAll(backendRes.items)
+                    mbRes?.items?.let { addAll(it) }
+                }.filter { item -> matchesMediaItemFilter(item, filter) }
+                val (deduped, suppressed) = MetadataMatcher.deduplicateLiveItems(combined)
+                val sorted = deduped.sortedWith(
+                    compareByDescending<MediaItem> { it.inCloudCatalogue }
+                        .thenByDescending { it.popularity }
+                        .thenByDescending { it.rating }
+                )
+                val sources = buildList {
+                    if (cloudItems.isNotEmpty()) add("Catalogue")
+                    if (backendRes.sourceLabel.isNotBlank()) add(backendRes.sourceLabel)
+                    if (mbRes != null) add("MovieBox")
+                }.joinToString(" • ")
+                return@coroutineScope PagedMediaResult(
+                    items = sorted,
+                    page = page,
+                    hasNextPage = backendRes.hasNextPage,
+                    totalPages = backendRes.totalPages,
+                    sourceLabel = sources,
+                    duplicatesSuppressed = suppressed + backendRes.duplicatesSuppressed
+                )
+            }
+        }
+
         val anilistDeferred = async {
-            val allowAnime = filter.category == CatalogueCategory.ALL ||
-                filter.category == CatalogueCategory.ANIME ||
-                filter.mediaType == MediaType.ANIME
+            val allowAnime = (filter.mediaType == null || filter.mediaType == MediaType.ANIME) &&
+                (filter.category == CatalogueCategory.ALL ||
+                    filter.category == CatalogueCategory.ANIME ||
+                    filter.category == CatalogueCategory.ANIMATION)
             if (allowAnime) {
                 aniListProvider.search(query, filter, page).getOrNull()
             } else null
         }
         val tmdbDeferred = async {
-            if (tmdbProvider.isConfigured() && filter.category != CatalogueCategory.ANIME) {
+            if (tmdbProvider.isConfigured() && filter.category != CatalogueCategory.ANIME && filter.mediaType != MediaType.ANIME) {
                 tmdbProvider.search(query, filter, page).getOrNull()
-            } else if (tmdbProvider.isConfigured() && filter.category == CatalogueCategory.ANIME) {
-                tmdbProvider.search(query, filter.copy(mediaType = MediaType.SERIES), page).getOrNull()
-            } else null
-        }
-        val movieBoxDeferred = async {
-            if (page == 1 && movieBoxProvider.isConfigured()) {
-                movieBoxProvider.search(query, filter, page).getOrNull()
             } else null
         }
 
@@ -399,6 +581,17 @@ class CatalogueRepository(
 
     private suspend fun fetchLiveDetailForItem(item: MediaItem): Result<MediaDetail> {
         val id = item.subjectId
+        val workerUrls = activeWorkerUrls()
+        val isBackendEligible = id.startsWith("tmdb_") ||
+            id.startsWith("anilist_") ||
+            item.externalIds.tmdbId.isNotBlank() ||
+            item.externalIds.anilistId.isNotBlank()
+
+        if (workerUrls.isNotEmpty() && backendCatalogueClient != null && isBackendEligible) {
+            val backendDetail = backendCatalogueClient.fetchDetail(workerUrls, item)
+            if (backendDetail.isSuccess) return backendDetail
+        }
+
         return when {
             id.startsWith("anilist_") || item.externalIds.anilistId.isNotBlank() -> {
                 val extId = item.externalIds.anilistId.ifBlank { id }
@@ -417,6 +610,24 @@ class CatalogueRepository(
                 movieBoxProvider.fetchDetail(item.externalIds.movieboxId.ifBlank { id }, item.mediaType)
             }
         }
+    }
+
+    /**
+     * On-demand TV season episode loader for seasons 4+ (uses Cloud Backend first, then direct TMDB).
+     */
+    suspend fun loadTvSeasonEpisodes(
+        tmdbId: String,
+        seasonNumber: Int,
+        configOverride: ServerConfig? = null
+    ): Result<SeasonGroup> {
+        val workerUrls = if (backendCatalogueClient != null) {
+            (configOverride ?: serverConfigProvider()).workerCandidateUrls
+        } else emptyList()
+        if (workerUrls.isNotEmpty() && backendCatalogueClient != null) {
+            val fromBackend = backendCatalogueClient.fetchTvSeasonEpisodes(workerUrls, tmdbId, seasonNumber)
+            if (fromBackend.isSuccess) return fromBackend
+        }
+        return tmdbProvider.fetchSeasonEpisodes(tmdbId, seasonNumber)
     }
 
     private suspend fun fetchCloudDetail(mediaId: String): MediaDetail? {

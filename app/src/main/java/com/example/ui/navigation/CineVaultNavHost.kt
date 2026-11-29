@@ -346,6 +346,9 @@ fun CineVaultAppShell(
                                         if (entry.completed) 0L else entry.positionMs
                                     )
                                 },
+                                onPlayPersonalMedia = { pm ->
+                                    openPlayer(pm.toMediaItem(), "", 0, 0, "", 0, 0L)
+                                },
                                 onTriggerGoogleSignIn = onTriggerGoogleSignIn,
                                 onBrowseCatalogue = { navigateToTopLevel(HomeRoute) }
                             )
