@@ -96,7 +96,7 @@ cd /opt/cinevault/backend
 
 ```bash
 cd /opt/cinevault/backend
-cp .env.ec2.example .env
+cp env.ec2.example .env
 chmod 600 .env
 ```
 
