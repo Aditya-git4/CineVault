@@ -42,5 +42,18 @@ backend/secrets/
 *.pem
 *.key
 
+# Signing keystores & private credentials (NEVER commit upload keystores)
+*.jks
+*.keystore
+*.p12
+my-upload-key.jks
+keystore.properties
 debug.keystore
+!debug.keystore.base64
+
+# Local Android build outputs
+app/build/
+release-artifacts/
+*.apk
+*.aab
 *-debug.log

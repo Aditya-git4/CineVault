@@ -1,0 +1,95 @@
+name: Android CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  android-build-and-test:
+    name: Android Unit Tests, Lint & Debug Compile
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle & validate wrapper
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          validate-wrappers: true
+
+      - name: Restore debug keystore from repository template
+        run: |
+          if [ ! -f debug.keystore ] && [ -f debug.keystore.base64 ]; then
+            base64 -d debug.keystore.base64 > debug.keystore
+          fi
+
+      - name: Verify Gradle wrapper & toolchain
+        run: |
+          chmod +x gradlew
+          ./gradlew --version
+
+      - name: Run Android JVM unit tests
+        run: ./gradlew :app:testDebugUnitTest --stacktrace
+
+      - name: Run Android Lint
+        run: ./gradlew :app:lintDebug --stacktrace
+
+      - name: Assemble Debug APK (CI verification build)
+        run: ./gradlew :app:assembleDebug --stacktrace
+
+      - name: Upload test & lint reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-ci-reports
+          if-no-files-found: ignore
+          retention-days: 14
+          path: |
+            app/build/reports/tests/testDebugUnitTest/
+            app/build/reports/lint-results-debug.html
+            app/build/reports/lint-results-debug.xml
+
+      - name: Upload CI Debug APK (non-release)
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cinevault-debug-ci-apk
+          retention-days: 7
+          path: app/build/outputs/apk/debug/app-debug.apk
+
+  backend-node-tests:
+    name: Backend Node.js Verification
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install backend dependencies
+        working-directory: backend/ingestion-worker
+        run: npm install --no-audit --no-fund
+
+      - name: Run Node.js backend unit & security tests
+        working-directory: backend/ingestion-worker
+        run: node --test tests/*.test.mjs playback/*.test.mjs

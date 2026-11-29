@@ -183,64 +183,19 @@ fun ServerScreen(
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "FastAPI Backend Connection",
+                            text = "Backend & Server Connection",
                             style = MaterialTheme.typography.titleLarge,
                             color = MaterialTheme.colorScheme.onSurface
                         )
                     }
 
                     OutlinedTextField(
-                        value = baseUrlInput,
-                        onValueChange = { baseUrlInput = it },
-                        label = { Text("Server Base URL") },
-                        placeholder = {
-                            Text(
-                                text = "https://cine.yourdomain.com or http://100.x.y.z:8000",
-                                fontFamily = JetBrainsMonoFontFamily,
-                                style = MaterialTheme.typography.bodySmall
-                            )
-                        },
-                        singleLine = true,
-                        textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = JetBrainsMonoFontFamily),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = MaterialTheme.colorScheme.primary,
-                            unfocusedBorderColor = MaterialTheme.colorScheme.outline
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("server_url_input")
-                    )
-
-                    OutlinedTextField(
-                        value = authTokenInput,
-                        onValueChange = { authTokenInput = it },
-                        label = { Text("Optional Auth / Bearer Token") },
-                        placeholder = { Text("Leave blank if your server has no auth header") },
-                        leadingIcon = { Icon(Icons.Filled.Key, contentDescription = null) },
-                        trailingIcon = {
-                            Text(
-                                text = if (showToken) "Hide" else "Show",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier
-                                    .clickable { showToken = !showToken }
-                                    .padding(horizontal = 10.dp, vertical = 8.dp)
-                            )
-                        },
-                        visualTransformation = if (showToken) VisualTransformation.None else PasswordVisualTransformation(),
-                        singleLine = true,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("server_token_input")
-                    )
-
-                    OutlinedTextField(
                         value = workerUrlInput,
                         onValueChange = { workerUrlInput = it },
-                        label = { Text("Primary Cloud Playback API URL (AWS EC2)") },
+                        label = { Text("Primary Cloud Playback API URL (AWS EC2 / Tunnel)") },
                         placeholder = {
                             Text(
-                                text = "https://api.yourdomain.com",
+                                text = "https://api.yourdomain.com or https://*.trycloudflare.com",
                                 fontFamily = JetBrainsMonoFontFamily,
                                 style = MaterialTheme.typography.bodySmall
                             )
@@ -276,6 +231,51 @@ fun ServerScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("secondary_worker_url_input")
+                    )
+
+                    OutlinedTextField(
+                        value = authTokenInput,
+                        onValueChange = { authTokenInput = it },
+                        label = { Text("Optional Auth / Bearer Token") },
+                        placeholder = { Text("Leave blank if using Google Sign-In / Firebase Auth") },
+                        leadingIcon = { Icon(Icons.Filled.Key, contentDescription = null) },
+                        trailingIcon = {
+                            Text(
+                                text = if (showToken) "Hide" else "Show",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier
+                                    .clickable { showToken = !showToken }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp)
+                            )
+                        },
+                        visualTransformation = if (showToken) VisualTransformation.None else PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("server_token_input")
+                    )
+
+                    OutlinedTextField(
+                        value = baseUrlInput,
+                        onValueChange = { baseUrlInput = it },
+                        label = { Text("Optional Direct MovieBox FastAPI URL (Legacy)") },
+                        placeholder = {
+                            Text(
+                                text = "http://100.x.y.z:8000 (leave blank when using Cloud Playback API)",
+                                fontFamily = JetBrainsMonoFontFamily,
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        },
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = JetBrainsMonoFontFamily),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = MaterialTheme.colorScheme.primary,
+                            unfocusedBorderColor = MaterialTheme.colorScheme.outline
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("server_url_input")
                     )
 
                     Text(
@@ -960,32 +960,48 @@ private fun BackendHealthDashboard(report: BackendHealthReport) {
                 }
             }
 
-            if (report.metadataProviders.isNotEmpty()) {
+            if (report.summary.isNotBlank()) {
                 Text(
-                    text = "Metadata Providers",
-                    style = MaterialTheme.typography.labelMedium,
+                    text = report.summary,
+                    style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+            }
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = if (report.firebaseReady) {
+                        MaterialTheme.colorScheme.tertiary.copy(alpha = 0.16f)
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainerHighest
+                    }
                 ) {
-                    report.metadataProviders.forEach { (name, active) ->
-                        Surface(
-                            shape = RoundedCornerShape(6.dp),
-                            color = if (active) {
-                                MaterialTheme.colorScheme.tertiary.copy(alpha = 0.16f)
-                            } else {
-                                MaterialTheme.colorScheme.surfaceContainerHighest
-                            }
-                        ) {
-                            Text(
-                                text = "$name: ${if (active) "Active" else "Off"}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (active) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                            )
+                    Text(
+                        text = "Firebase: ${if (report.firebaseReady) "Connected" else "Offline"}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (report.firebaseReady) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
+                report.metadataProviders.forEach { (name, active) ->
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = if (active) {
+                            MaterialTheme.colorScheme.tertiary.copy(alpha = 0.16f)
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerHighest
                         }
+                    ) {
+                        Text(
+                            text = "$name: ${if (active) "Active" else "Off"}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (active) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
                     }
                 }
             }

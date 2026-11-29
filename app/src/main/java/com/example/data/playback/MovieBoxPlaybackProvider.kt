@@ -282,7 +282,7 @@ class MovieBoxPlaybackProvider(
         }
         val started = System.currentTimeMillis()
         try {
-            val resp = executeGet("$base/api/playback/health", authToken)
+            val resp = executeGetWithRetry("$base/api/playback/health", authToken)
             val latency = System.currentTimeMillis() - started
             if (resp.code == 401 || resp.code == 403) {
                 return@withContext BackendHealthReport(
@@ -296,26 +296,57 @@ class MovieBoxPlaybackProvider(
             if (resp.code in 200..299) {
                 return@withContext parseBackendHealthJson(resp.body, latency)
             }
-            // Fallback to /health for older ingestion worker deployments
-            val legacyResp = executeGet("$base/health", authToken)
+            // Fallback to /health for coordinator / legacy deployments
+            val legacyResp = executeGetWithRetry("$base/health", authToken)
             val legacyLatency = System.currentTimeMillis() - started
             if (legacyResp.code in 200..299) {
                 return@withContext parseLegacyHealthJson(legacyResp.body, legacyLatency)
             }
+            val code = resp.code
+            val detail = when (code) {
+                502, 503, 504 -> "Reverse proxy / Cloudflare Tunnel responded HTTP $code — the CineVault backend container may be restarting or stopped."
+                404 -> "Server reached, but neither /api/playback/health nor /health responded (HTTP 404). Verify this is your CineVault Node.js backend URL."
+                else -> "Verify your CineVault backend is running and exposes /api/playback/health."
+            }
             BackendHealthReport(
                 reachable = false,
                 latencyMs = latency,
-                summary = "Playback backend returned HTTP ${resp.code}",
-                errorDetail = "Verify your CineVault backend is running and exposes /api/playback/health."
+                summary = "Playback backend returned HTTP $code",
+                errorDetail = detail
             )
         } catch (e: Exception) {
+            val latency = System.currentTimeMillis() - started
+            val detail = when (e) {
+                is UnknownHostException -> "Host could not be resolved. Check your domain or Cloudflare Quick Tunnel URL."
+                is ConnectException -> "Connection refused. Ensure Docker containers and reverse proxy/tunnel are running."
+                is SocketTimeoutException -> "Connection timed out after ${latency}ms. Check EC2 security groups or tunnel status."
+                is SSLException -> "HTTPS/TLS handshake failed. Verify certificate or Cloudflare Tunnel hostname."
+                else -> e.localizedMessage ?: "Connection timed out or host unreachable."
+            }
             BackendHealthReport(
                 reachable = false,
-                latencyMs = System.currentTimeMillis() - started,
+                latencyMs = latency,
                 summary = "Could not reach CineVault Cloud Playback API",
-                errorDetail = e.localizedMessage ?: "Connection timed out or host unreachable."
+                errorDetail = detail
             )
         }
+    }
+
+    private suspend fun executeGetWithRetry(url: String, authToken: String, maxAttempts: Int = 2): RawHttpResponse {
+        var lastException: Exception? = null
+        for (attempt in 1..maxAttempts) {
+            try {
+                val resp = executeGet(url, authToken)
+                if (resp.code !in setOf(502, 503, 504) || attempt == maxAttempts) {
+                    return resp
+                }
+            } catch (e: IOException) {
+                lastException = e
+                if (attempt == maxAttempts) throw e
+            }
+            kotlinx.coroutines.delay(350L)
+        }
+        throw lastException ?: IOException("Health probe failed for $url")
     }
 
     suspend fun fetchCloudAvailability(
@@ -961,41 +992,53 @@ class MovieBoxPlaybackProvider(
         val healthyCount = providersList.count { it.healthy == true }
         val enabledCount = providersList.count { it.enabled }
         val overall = root.str("status").ifBlank { if (healthyCount > 0) "healthy" else "unconfigured" }
+        val firebaseReady = root.bool("firebaseReady", false)
 
         return BackendHealthReport(
             reachable = true,
             backendStatus = root.str("backendStatus").ifBlank { "ok" },
             overallStatus = overall,
-            firebaseReady = root.bool("firebaseReady", false),
+            firebaseReady = firebaseReady,
             latencyMs = latencyMs,
             checkedAt = root.str("checkedAt"),
             metadataProviders = metaMap,
             playbackProviders = providersList,
             summary = when {
                 healthyCount > 0 -> "Connected • $healthyCount/$enabledCount playback provider(s) healthy (${latencyMs}ms)"
-                enabledCount > 0 -> "Backend reachable, but $enabledCount configured playback provider(s) failed health check."
-                else -> "Backend reachable (${latencyMs}ms) • Configure at least one upstream provider env var on backend."
+                enabledCount > 0 -> "Backend connected (${latencyMs}ms), but $enabledCount configured playback provider(s) failed health check."
+                else -> "Backend connected (${latencyMs}ms) • Firebase ${if (firebaseReady) "ready" else "offline"} • 0/${providersList.size} playback providers configured"
+            },
+            errorDetail = when {
+                healthyCount > 0 -> ""
+                enabledCount > 0 -> "Inspect upstream playback provider status cards below."
+                else -> "Backend coordinator is healthy, but no upstream playback provider (MovieBox, MX Player, AniFlow, or TUI) is configured on the server yet."
             }
         )
     }
 
     private fun parseLegacyHealthJson(rawJson: String, latencyMs: Long): BackendHealthReport {
         val root = parseJsonObject(rawJson)
-        val providersObj = root?.obj("providers")
+        val metaObj = root?.obj("metadataProviders") ?: root?.obj("providers")
         val metaMap = buildMap<String, Boolean> {
-            providersObj?.forEach { (k, v) ->
-                if (k == "TMDB" || k == "ANILIST" || k == "JIKAN") {
+            metaObj?.forEach { (k, v) ->
+                if (k == "TMDB" || k == "ANILIST" || k == "JIKAN" || k == "STREAMX") {
                     put(k, (v as? JsonPrimitive)?.contentOrNull?.equals("true", ignoreCase = true) == true)
                 }
             }
         }
+        val firebaseReady = root?.bool("firebaseReady", false) == true
+        val firebaseMode = root?.obj("firebase")?.str("mode").orEmpty()
         return BackendHealthReport(
             reachable = true,
             backendStatus = root?.str("status").orEmpty().ifBlank { "ok" },
-            overallStatus = "legacy",
+            overallStatus = if (firebaseReady) "healthy" else "degraded",
+            firebaseReady = firebaseReady,
             latencyMs = latencyMs,
             metadataProviders = metaMap,
-            summary = "Legacy worker /health reachable (${latencyMs}ms). Deploy updated CineVault backend for multi-provider diagnostics."
+            summary = buildString {
+                append("Backend /health reachable (${latencyMs}ms)")
+                if (firebaseMode.isNotBlank()) append(" • Firebase: $firebaseMode")
+            }
         )
     }
 

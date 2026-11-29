@@ -732,48 +732,96 @@ class CineVaultViewModel(
         }
 
         viewModelScope.launch {
+            val hasCloudUrl = !cleanWorker.isNullOrBlank() || !cleanSecondary.isNullOrBlank()
             _diagnostics.value = ServerDiagnostics(
                 isChecking = true,
-                summary = if (!cleanWorker.isNullOrBlank() || !cleanSecondary.isNullOrBlank()) {
+                summary = if (hasCloudUrl) {
                     "Probing CineVault Cloud Playback API…"
                 } else {
-                    "Probing MovieBox FastAPI backend…"
+                    "Probing backend health…"
                 }
             )
 
             var healthReport: BackendHealthReport? = null
-            if (!cleanWorker.isNullOrBlank() || !cleanSecondary.isNullOrBlank()) {
+            if (hasCloudUrl) {
                 healthReport = playbackRepository.checkBackendHealthWithFailover(
                     primaryWorkerUrl = cleanWorker.orEmpty(),
                     secondaryWorkerUrl = cleanSecondary.orEmpty(),
                     authToken = authToken.trim()
                 )
                 _backendHealth.value = healthReport
+            } else if (!cleanBase.isNullOrBlank()) {
+                // Check whether the URL entered in the direct field is actually a CineVault Node.js backend
+                val detectedNodeHealth = playbackRepository.checkBackendHealth(
+                    workerBaseUrl = cleanBase,
+                    authToken = authToken.trim()
+                )
+                if (detectedNodeHealth.reachable) {
+                    healthReport = detectedNodeHealth
+                    _backendHealth.value = detectedNodeHealth
+                } else {
+                    _backendHealth.value = null
+                }
             } else {
                 _backendHealth.value = null
             }
 
-            if (!cleanBase.isNullOrBlank()) {
+            val baseDuplicatesCloud = !cleanBase.isNullOrBlank() &&
+                (cleanBase == cleanWorker || cleanBase == cleanSecondary)
+
+            if (healthReport != null && (cleanBase.isNullOrBlank() || baseDuplicatesCloud || !hasCloudUrl)) {
+                val badges = buildList {
+                    add("Firebase: ${if (healthReport.firebaseReady) "Connected" else "Offline"}")
+                    healthReport.metadataProviders.forEach { (name, active) ->
+                        if (active) add("Metadata: $name")
+                    }
+                    val healthyNames = healthReport.playbackProviders
+                        .filter { it.healthy == true }
+                        .map { it.name }
+                    if (healthyNames.isNotEmpty()) {
+                        healthyNames.forEach { add("Provider: $it") }
+                    } else if (healthReport.playbackProviders.isNotEmpty()) {
+                        add("Providers: 0/${healthReport.playbackProviders.size} configured")
+                    }
+                }
+                val extraHint = if (!hasCloudUrl && !cleanBase.isNullOrBlank()) {
+                    "Tip: Move this URL into Primary Cloud Playback API URL and tap Save for full playback routing."
+                } else {
+                    healthReport.errorDetail
+                }
+                _diagnostics.value = ServerDiagnostics(
+                    isChecking = false,
+                    reachable = healthReport.reachable,
+                    statusCode = if (healthReport.reachable) 200 else null,
+                    latencyMs = healthReport.latencyMs,
+                    serverTitle = "CineVault Cloud Playback API",
+                    detectedRoutes = badges,
+                    summary = healthReport.summary,
+                    hint = extraHint
+                )
+            } else if (!cleanBase.isNullOrBlank()) {
                 val draftConfig = serverConfig.value.copy(
                     baseUrl = cleanBase,
                     authToken = authToken.trim(),
                     routingMode = routingMode,
                     endpoints = endpoints
                 )
-                _diagnostics.value = apiClient.testConnection(draftConfig)
-            } else if (healthReport != null) {
-                val healthyNames = healthReport.playbackProviders
-                    .filter { it.healthy == true }
-                    .map { it.name }
-                _diagnostics.value = ServerDiagnostics(
-                    isChecking = false,
-                    reachable = healthReport.reachable,
-                    latencyMs = healthReport.latencyMs,
-                    serverTitle = "CineVault Cloud Playback API",
-                    detectedRoutes = healthyNames.map { "Provider: $it" },
-                    summary = healthReport.summary,
-                    hint = healthReport.errorDetail
-                )
+                val directResult = apiClient.testConnection(draftConfig)
+                // Never overwrite a healthy Cloud Playback API result with a secondary legacy failure
+                if (healthReport?.reachable == true && directResult.reachable != true) {
+                    _diagnostics.value = ServerDiagnostics(
+                        isChecking = false,
+                        reachable = true,
+                        statusCode = 200,
+                        latencyMs = healthReport.latencyMs,
+                        serverTitle = "CineVault Cloud Playback API",
+                        detectedRoutes = listOf("Firebase: ${if (healthReport.firebaseReady) "Connected" else "Offline"}"),
+                        summary = healthReport.summary,
+                        hint = "Cloud Playback API is reachable. Optional Direct FastAPI check reported: ${directResult.summary}"
+                    )
+                } else {
+                    _diagnostics.value = directResult
+                }
             }
         }
     }

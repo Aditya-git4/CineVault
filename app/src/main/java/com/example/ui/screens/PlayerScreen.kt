@@ -233,9 +233,14 @@ fun PlayerScreen(
     }
 
     // Prepare media item whenever playback URL, bundle, headers, or reload counter changes
-    LaunchedEffect(state.activePlaybackUrl, state.bundle, state.activeHeaders, state.streamReloadCounter) {
+    LaunchedEffect(state.activePlaybackUrl, state.bundle, state.activeHeaders, state.streamReloadCounter, state.isLoading) {
         val url = state.activePlaybackUrl
-        if (url.isBlank()) return@LaunchedEffect
+        if (url.isBlank()) {
+            if (!state.isLoading) {
+                isBuffering = false
+            }
+            return@LaunchedEffect
+        }
         playerError = null
         isExpiredUrlError = false
         isBuffering = true
@@ -440,7 +445,7 @@ fun PlayerScreen(
                 CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
                 if (state.isLoading) {
                     Text(
-                        text = "Resolving stream from MovieBox…",
+                        text = "Resolving playback stream…",
                         style = MaterialTheme.typography.labelMedium,
                         color = Color.White.copy(alpha = 0.85f)
                     )

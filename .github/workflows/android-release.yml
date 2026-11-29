@@ -1,0 +1,201 @@
+name: Android Signed APK Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag (e.g. v1.0.0). Defaults to v1.0.<run_number> if left empty.'
+        required: false
+        default: ''
+      prerelease:
+        description: 'Mark GitHub Release as a pre-release'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-publish-release-apk:
+    name: Build, Verify & Publish Signed Release APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: tag_info
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [ -n "${{ inputs.release_tag }}" ]; then
+            TAG="${{ inputs.release_tag }}"
+          else
+            TAG="v1.0.${{ github.run_number }}"
+          fi
+          echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag: ${TAG}"
+
+      - name: Validate required signing secrets (fail closed)
+        env:
+          UPLOAD_KEYSTORE_B64: ${{ secrets.CINEVAULT_UPLOAD_KEYSTORE_BASE64 }}
+          STORE_PW: ${{ secrets.CINEVAULT_STORE_PASSWORD }}
+          KEY_PW: ${{ secrets.CINEVAULT_KEY_PASSWORD }}
+        run: |
+          MISSING=0
+          if [ -z "$UPLOAD_KEYSTORE_B64" ]; then
+            echo "::error::Missing required GitHub secret: CINEVAULT_UPLOAD_KEYSTORE_BASE64"
+            MISSING=1
+          fi
+          if [ -z "$STORE_PW" ]; then
+            echo "::error::Missing required GitHub secret: CINEVAULT_STORE_PASSWORD"
+            MISSING=1
+          fi
+          if [ -z "$KEY_PW" ]; then
+            echo "::error::Missing required GitHub secret: CINEVAULT_KEY_PASSWORD"
+            MISSING=1
+          fi
+          if [ "$MISSING" -ne 0 ]; then
+            echo "::error::Release aborted to prevent publishing an unsigned APK. Configure the signing secrets in Settings -> Secrets and variables -> Actions (see docs/ANDROID_APK_RELEASE.md)."
+            exit 1
+          fi
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle & validate wrapper
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          validate-wrappers: true
+
+      - name: Decode upload keystore & verify alias
+        env:
+          UPLOAD_KEYSTORE_B64: ${{ secrets.CINEVAULT_UPLOAD_KEYSTORE_BASE64 }}
+          STORE_PW: ${{ secrets.CINEVAULT_STORE_PASSWORD }}
+        run: |
+          KEYSTORE_FILE="${RUNNER_TEMP}/my-upload-key.jks"
+          printf '%s' "$UPLOAD_KEYSTORE_B64" | tr -d '\n\r ' | base64 -d > "$KEYSTORE_FILE"
+          chmod 600 "$KEYSTORE_FILE"
+          keytool -list -keystore "$KEYSTORE_FILE" -storepass "$STORE_PW" -alias upload >/dev/null
+          echo "KEYSTORE_PATH=${KEYSTORE_FILE}" >> "$GITHUB_ENV"
+
+          # Also restore debug keystore if needed by unit test tasks
+          if [ ! -f debug.keystore ] && [ -f debug.keystore.base64 ]; then
+            base64 -d debug.keystore.base64 > debug.keystore
+          fi
+
+      - name: Configure google-services.json
+        env:
+          GOOGLE_SERVICES_B64: ${{ secrets.CINEVAULT_GOOGLE_SERVICES_JSON_BASE64 }}
+        run: |
+          if [ -n "$GOOGLE_SERVICES_B64" ]; then
+            echo "Applying CINEVAULT_GOOGLE_SERVICES_JSON_BASE64 override to app/google-services.json"
+            printf '%s' "$GOOGLE_SERVICES_B64" | tr -d '\n\r ' | base64 -d > app/google-services.json
+          fi
+          if [ ! -f app/google-services.json ]; then
+            echo "::error::app/google-services.json is missing. Commit it or set CINEVAULT_GOOGLE_SERVICES_JSON_BASE64."
+            exit 1
+          fi
+          grep -q '"package_name": "com.aistudio.cinevault.kmpzqx"' app/google-services.json || {
+            echo "::error::app/google-services.json does not contain package_name com.aistudio.cinevault.kmpzqx"
+            exit 1
+          }
+
+      - name: Run unit tests & build signed release APK
+        env:
+          STORE_PASSWORD: ${{ secrets.CINEVAULT_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.CINEVAULT_KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:testDebugUnitTest :app:assembleRelease --stacktrace
+
+      - name: Verify APK signature, applicationId, version & SHA-256
+        id: verify_apk
+        run: |
+          SRC_APK="app/build/outputs/apk/release/app-release.apk"
+          if [ ! -s "$SRC_APK" ]; then
+            echo "::error::Expected signed APK not found at $SRC_APK"
+            exit 1
+          fi
+
+          mkdir -p release-artifacts
+          APK_NAME="CineVault-${RELEASE_TAG}-release.apk"
+          DEST_APK="release-artifacts/${APK_NAME}"
+          cp "$SRC_APK" "$DEST_APK"
+
+          BUILD_TOOLS_DIR="$(find "${ANDROID_HOME}/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          echo "Using Android Build Tools: ${BUILD_TOOLS_DIR}"
+
+          echo "=== Verifying APK Signature ==="
+          "${BUILD_TOOLS_DIR}/apksigner" verify --verbose --print-certs "$DEST_APK"
+
+          echo "=== Verifying APK Metadata (applicationId, versionCode, versionName) ==="
+          BADGING="$("${BUILD_TOOLS_DIR}/aapt2" dump badging "$DEST_APK" | head -n 5)"
+          echo "$BADGING"
+          echo "$BADGING" | grep -q "name='com.aistudio.cinevault.kmpzqx'" || {
+            echo "::error::APK applicationId mismatch! Expected com.aistudio.cinevault.kmpzqx"
+            exit 1
+          }
+
+          VERSION_CODE="$(echo "$BADGING" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p" | head -n 1)"
+          VERSION_NAME="$(echo "$BADGING" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p" | head -n 1)"
+
+          (cd release-artifacts && sha256sum "${APK_NAME}" > "${APK_NAME}.sha256")
+          APK_SHA256="$(awk '{print $1}' "release-artifacts/${APK_NAME}.sha256")"
+          APK_SIZE="$(du -h "$DEST_APK" | awk '{print $1}')"
+
+          echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
+          echo "apk_sha256=${APK_SHA256}" >> "$GITHUB_OUTPUT"
+          echo "apk_size=${APK_SIZE}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Clean up temporary keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/my-upload-key.jks"
+
+      - name: Upload signed APK build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cinevault-signed-release-${{ env.RELEASE_TAG }}
+          retention-days: 30
+          path: release-artifacts/*
+
+      - name: Publish GitHub Release with Signed APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: CineVault ${{ env.RELEASE_TAG }} (Signed Android APK)
+          prerelease: ${{ inputs.prerelease || false }}
+          generate_release_notes: true
+          body: |
+            ## CineVault Android Release (`${{ env.RELEASE_TAG }}`)
+
+            - **Application ID:** `com.aistudio.cinevault.kmpzqx`
+            - **Version:** `${{ steps.verify_apk.outputs.version_name }}` (`versionCode ${{ steps.verify_apk.outputs.version_code }}`)
+            - **APK File:** `${{ steps.verify_apk.outputs.apk_name }}` (${{ steps.verify_apk.outputs.apk_size }})
+            - **Signature Verification:** Verified via `apksigner verify`
+            - **SHA-256:** `${{ steps.verify_apk.outputs.apk_sha256 }}`
+
+            ### Install on Android (No USB Needed)
+            1. Open `https://github.com/Aditya-git4/CineVault/releases` on your Android phone.
+            2. Download **`${{ steps.verify_apk.outputs.apk_name }}`**.
+            3. Tap the downloaded APK and allow **Install unknown apps** for your browser/Files app if prompted.
+            4. Sign in with Google, open the **Server** tab, enter your current backend URL (AWS EC2 / Cloudflare Tunnel), tap **Test Connection**, and tap **Save**.
+
+            > **Note on Google Sign-In:** Make sure your release upload keystore's SHA-1 fingerprint is registered in Firebase Console for `com.aistudio.cinevault.kmpzqx` (see `docs/ANDROID_APK_RELEASE.md`).
+          files: |
+            release-artifacts/CineVault-${{ env.RELEASE_TAG }}-release.apk
+            release-artifacts/CineVault-${{ env.RELEASE_TAG }}-release.apk.sha256

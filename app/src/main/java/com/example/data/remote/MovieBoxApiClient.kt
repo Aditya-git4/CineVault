@@ -44,29 +44,50 @@ class MovieBoxApiClient(
             return@withContext ServerDiagnostics(
                 reachable = false,
                 summary = "Enter a valid http:// or https:// server URL first.",
-                hint = "Example: https://cine.yourdomain.com or http://100.64.0.10:8000"
+                hint = "Example: https://api.yourdomain.com or https://your-tunnel.trycloudflare.com"
             )
         }
 
         val base = config.normalizedBaseUrl
         val start = System.currentTimeMillis()
         try {
-            // 1. Probe FastAPI /openapi.json for instant route & title discovery
+            // 1. Probe CineVault Node.js Cloud Playback API (/api/playback/health) first
+            val playbackHealthResp = executeRawGet("$base/api/playback/health", config.authToken)
+            val playbackLatency = System.currentTimeMillis() - start
+            if (playbackHealthResp.code in 200..299 && looksLikeCineVaultNodeBackend(playbackHealthResp.body)) {
+                return@withContext parseCineVaultNodeDiagnostics(
+                    body = playbackHealthResp.body,
+                    statusCode = playbackHealthResp.code,
+                    latencyMs = playbackLatency,
+                    probedRoute = "/api/playback/health"
+                )
+            }
+
+            // 2. Probe CineVault Node.js /health endpoint
+            val nodeHealthResp = executeRawGet("$base/health", config.authToken)
+            val nodeLatency = System.currentTimeMillis() - start
+            if (nodeHealthResp.code in 200..299 && looksLikeCineVaultNodeBackend(nodeHealthResp.body)) {
+                return@withContext parseCineVaultNodeDiagnostics(
+                    body = nodeHealthResp.body,
+                    statusCode = nodeHealthResp.code,
+                    latencyMs = nodeLatency,
+                    probedRoute = "/health"
+                )
+            }
+
+            // 3. Probe FastAPI /openapi.json for direct MovieBox FastAPI deployments
             val openApiResp = executeRawGet("$base/openapi.json", config.authToken)
             val latency = System.currentTimeMillis() - start
 
             if (openApiResp.code in 200..299) {
-                val root = runCatching { JSONObject(openApiResp.body) }.getOrNull()
-                val title = root?.optJSONObject("info")?.optString("title").orEmpty()
-                    .ifBlank { "FastAPI MovieBox Backend" }
-                val pathsObj = root?.optJSONObject("paths")
-                val routes = mutableListOf<String>()
-                if (pathsObj != null) {
-                    val keys = pathsObj.keys()
-                    while (keys.hasNext()) {
-                        routes.add(keys.next())
-                    }
-                }
+                val root = runCatching {
+                    kotlinx.serialization.json.Json.parseToJsonElement(openApiResp.body) as? kotlinx.serialization.json.JsonObject
+                }.getOrNull()
+                val infoObj = root?.get("info") as? kotlinx.serialization.json.JsonObject
+                val title = (infoObj?.get("title") as? kotlinx.serialization.json.JsonPrimitive)?.content
+                    ?.takeIf { it.isNotBlank() } ?: "FastAPI MovieBox Backend"
+                val pathsObj = root?.get("paths") as? kotlinx.serialization.json.JsonObject
+                val routes = pathsObj?.keys?.toList().orEmpty()
                 return@withContext ServerDiagnostics(
                     reachable = true,
                     statusCode = openApiResp.code,
@@ -78,7 +99,7 @@ class MovieBoxApiClient(
                 )
             }
 
-            // 2. Fallback: Probe configured /home path directly
+            // 4. Fallback: Probe configured /home path directly (legacy FastAPI)
             val homeStart = System.currentTimeMillis()
             val homeResp = executeRawGet("$base${config.endpoints.homePath}", config.authToken)
             val homeLatency = System.currentTimeMillis() - homeStart
@@ -95,7 +116,7 @@ class MovieBoxApiClient(
                 )
             }
 
-            // 3. Fallback: Probe /docs
+            // 5. Fallback: Probe /docs
             val docsResp = executeRawGet("$base/docs", config.authToken)
             if (docsResp.code in 200..299) {
                 return@withContext ServerDiagnostics(
@@ -109,25 +130,30 @@ class MovieBoxApiClient(
                 )
             }
 
-            val hint = when (homeResp.code) {
-                401, 403 -> "Server rejected request (HTTP ${homeResp.code}). Add your Bearer/Auth token or check upstream login session."
-                404 -> "Server reached, but ${config.endpoints.homePath} returned 404. Check Endpoint Overrides."
-                502, 503, 504 -> "Reverse proxy/tunnel is up, but moviebox_api_server.py appears stopped (HTTP ${homeResp.code})."
-                else -> "Server responded with HTTP ${homeResp.code}. Inspect FastAPI terminal logs."
+            val effectiveCode = when {
+                playbackHealthResp.code in listOf(401, 403, 502, 503, 504) -> playbackHealthResp.code
+                nodeHealthResp.code in listOf(401, 403, 502, 503, 504) -> nodeHealthResp.code
+                else -> homeResp.code
+            }
+            val hint = when (effectiveCode) {
+                401, 403 -> "Server rejected request (HTTP $effectiveCode). Add your Bearer/Auth token or check backend auth settings."
+                404 -> "Server reached, but neither /api/playback/health, /health, nor ${config.endpoints.homePath} responded. Verify your URL."
+                502, 503, 504 -> "Reverse proxy/Cloudflare Tunnel is up, but the backend container appears stopped or restarting (HTTP $effectiveCode)."
+                else -> "Server responded with HTTP $effectiveCode. Inspect backend container logs."
             }
             ServerDiagnostics(
                 reachable = false,
-                statusCode = homeResp.code,
+                statusCode = effectiveCode,
                 latencyMs = homeLatency,
-                summary = "Server returned HTTP ${homeResp.code}",
+                summary = "Server returned HTTP $effectiveCode",
                 hint = hint
             )
         } catch (e: Exception) {
             val latency = System.currentTimeMillis() - start
             val hint = when (e) {
-                is UnknownHostException -> "Host could not be resolved. Verify your domain spelling or Tailscale VPN connection."
-                is ConnectException -> "Connection refused. Ensure moviebox_api_server.py is bound to 0.0.0.0:8000 and your tunnel is running."
-                is SocketTimeoutException -> "Timed out after ${latency}ms. Check firewall rules or cloud container wake-up status."
+                is UnknownHostException -> "Host could not be resolved. Verify your domain spelling, Quick Tunnel URL, or network connection."
+                is ConnectException -> "Connection refused. Ensure the backend container is running and your tunnel/proxy is active."
+                is SocketTimeoutException -> "Timed out after ${latency}ms. Check firewall rules, tunnel status, or container startup."
                 is SSLException -> "TLS/HTTPS handshake failed. Verify your SSL certificate or Cloudflare Tunnel hostname."
                 else -> e.localizedMessage ?: "Network request failed."
             }
@@ -138,6 +164,63 @@ class MovieBoxApiClient(
                 hint = hint
             )
         }
+    }
+
+    private fun looksLikeCineVaultNodeBackend(body: String): Boolean {
+        val root = runCatching {
+            kotlinx.serialization.json.Json.parseToJsonElement(body) as? kotlinx.serialization.json.JsonObject
+        }.getOrNull() ?: return false
+        val service = (root["service"] as? kotlinx.serialization.json.JsonPrimitive)?.content.orEmpty()
+        val backendStatus = (root["backendStatus"] as? kotlinx.serialization.json.JsonPrimitive)?.content.orEmpty()
+        val playbackApi = (root["playbackApi"] as? kotlinx.serialization.json.JsonPrimitive)?.content.orEmpty()
+        return service.contains("cinevault", ignoreCase = true) ||
+            backendStatus.equals("ok", ignoreCase = true) ||
+            playbackApi.equals("true", ignoreCase = true) ||
+            root.containsKey("providers")
+    }
+
+    private fun parseCineVaultNodeDiagnostics(
+        body: String,
+        statusCode: Int,
+        latencyMs: Long,
+        probedRoute: String
+    ): ServerDiagnostics {
+        val root = runCatching {
+            kotlinx.serialization.json.Json.parseToJsonElement(body) as? kotlinx.serialization.json.JsonObject
+        }.getOrNull()
+        val firebaseReady = (root?.get("firebaseReady") as? kotlinx.serialization.json.JsonPrimitive)
+            ?.content?.equals("true", ignoreCase = true) == true
+        val providersArr = root?.get("providers") as? kotlinx.serialization.json.JsonArray
+        val providerCount = providersArr?.size ?: 0
+        val healthyCount = providersArr?.count { elem ->
+            val obj = elem as? kotlinx.serialization.json.JsonObject
+            (obj?.get("healthy") as? kotlinx.serialization.json.JsonPrimitive)
+                ?.content?.equals("true", ignoreCase = true) == true
+        } ?: 0
+        val routes = buildList {
+            add(probedRoute)
+            add("Firebase: ${if (firebaseReady) "Connected" else "Offline"}")
+            if (providerCount > 0) add("Playback Providers: $healthyCount/$providerCount healthy")
+        }
+        val summary = if (providerCount > 0) {
+            "Connected to CineVault Backend ($healthyCount/$providerCount playback providers healthy)"
+        } else {
+            "Connected to CineVault Cloud Backend (HTTP $statusCode)"
+        }
+        val hint = if (providerCount > 0 && healthyCount == 0) {
+            "Backend coordinator is healthy. Configure an upstream playback provider on the server to enable streaming, and save this URL under Primary Cloud Playback API URL."
+        } else {
+            "CineVault Node.js coordinator is reachable and healthy."
+        }
+        return ServerDiagnostics(
+            reachable = true,
+            statusCode = statusCode,
+            latencyMs = latencyMs,
+            serverTitle = "CineVault Cloud Playback API",
+            detectedRoutes = routes,
+            summary = summary,
+            hint = hint
+        )
     }
 
     suspend fun fetchHomeFeed(config: ServerConfig): Result<HomeFeed> = withContext(Dispatchers.IO) {
