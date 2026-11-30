@@ -184,25 +184,40 @@ def sites_for(media_type: str) -> tuple[str, ...]:
         return ("sto", "aniworld")
     if kind == "MOVIE":
         return ("aniworld", "sto") if INCLUDE_MOVIES else ()
-    return ("aniworld", "sto")
+    # For ANIME, only search aniworld to avoid ambiguous matches with sto
+    return ("aniworld",)
 
 
-def intro_skip_from(episode) -> dict[str, float] | None:
-    try:
-        skip_times = episode.skip_times
-    except Exception:  # noqa: BLE001 - AniSkip is best-effort metadata
+def intro_skip_from(episode, timeout_seconds: float = 3.0) -> dict[str, float] | None:
+    """Extract intro skip times with a hard timeout to avoid blocking on Jikan API."""
+    import concurrent.futures
+
+    def _extract() -> dict[str, float] | None:
+        try:
+            skip_times = episode.skip_times
+        except Exception:  # noqa: BLE001 - AniSkip is best-effort metadata
+            return None
+        if not isinstance(skip_times, dict) or not skip_times.get("found"):
+            return None
+        for entry in skip_times.get("results") or []:
+            if str(entry.get("skip_type")) != "op":
+                continue
+            interval = entry.get("interval") or {}
+            start = float(interval.get("start_time") or 0)
+            end = float(interval.get("end_time") or 0)
+            if end > start > 0:
+                return {"startSec": start, "endSec": end}
         return None
-    if not isinstance(skip_times, dict) or not skip_times.get("found"):
-        return None
-    for entry in skip_times.get("results") or []:
-        if str(entry.get("skip_type")) != "op":
-            continue
-        interval = entry.get("interval") or {}
-        start = float(interval.get("start_time") or 0)
-        end = float(interval.get("end_time") or 0)
-        if end > start > 0:
-            return {"startSec": start, "endSec": end}
-    return None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(_extract)
+        try:
+            return future.result(timeout=timeout_seconds)
+        except concurrent.futures.TimeoutError:
+            # Jikan API or AniSkip took too long; skip intro detection
+            return None
+        except Exception:  # noqa: BLE001 - any other error, treat as no intro
+            return None
 
 
 def available_languages(episode) -> list[str]:
@@ -387,8 +402,9 @@ def sources(
                 "message": f"No hoster offers '{lang}' for this episode.",
             }
 
+        # Only try hosters explicitly listed in HOSTER_ORDER; do not fall back to
+        # arbitrary providers (e.g., VOE) that may trigger CAPTCHAs or be unreliable.
         ordered = [h for h in HOSTER_ORDER if h in providers]
-        ordered += [h for h in providers if h not in ordered]
 
         attempts: list[dict[str, Any]] = []
         for hoster in ordered:
@@ -402,7 +418,7 @@ def sources(
                 attempts.append({"provider": hoster, "status": "NO_STREAM_FOUND"})
                 continue
 
-            intro = intro_skip_from(instance)
+            intro = intro_skip_from(instance, timeout_seconds=3.0)
             origin = SITE_BASE[site].split("/anime/")[0].split("/serie/")[0]
             return {
                 "status": "AVAILABLE",
