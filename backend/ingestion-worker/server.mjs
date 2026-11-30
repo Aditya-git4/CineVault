@@ -13,6 +13,7 @@ import { JellyfinProvider } from './playback/providers/jellyfinProvider.mjs';
 import { MetadataEnrichmentProvider } from './playback/providers/metadataEnrichmentProvider.mjs';
 import { PlaybackHealthMonitor } from './playback/healthMonitor.mjs';
 import { PlaybackEngine } from './playback/playbackEngine.mjs';
+import { PlaybackRelay } from './playback/relay.mjs';
 import { PersonalMediaService } from './playback/personalMediaService.mjs';
 import { CatalogueService } from './catalogue/catalogueService.mjs';
 import { FixedWindowRateLimiter, extractClientKey } from './playback/rateLimiter.mjs';
@@ -329,6 +330,17 @@ export async function createCineVaultBackend(options = {}) {
     fetchImpl: options.fetchImpl
   });
 
+  // IP-bound hosters (VOE/Filemoon) only answer the VPN egress that extracted
+  // them. Wrap those sources in signed relay URLs served by this process.
+  const playbackRelay = options.playbackRelay || new PlaybackRelay({
+    secret: env.PLAYBACK_RELAY_SECRET || env.ANIWORLD_PROVIDER_INTERNAL_TOKEN || '',
+    sidecarBaseUrl: env.ANIWORLD_PROVIDER_BASE_URL || '',
+    internalToken: env.ANIWORLD_PROVIDER_INTERNAL_TOKEN || '',
+    publicBaseUrl: env.PUBLIC_BASE_URL || '',
+    ttlSec: Number(env.PLAYBACK_RELAY_TTL_SECONDS || 21600),
+    fetchImpl: options.fetchImpl
+  });
+
   const healthMonitor = options.healthMonitor || new PlaybackHealthMonitor(providers);
   const playbackEngine = options.playbackEngine || new PlaybackEngine({
     providers,
@@ -631,6 +643,18 @@ export async function createCineVaultBackend(options = {}) {
         }
       }
 
+      if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === '/api/playback/relay') {
+        const target = playbackRelay.verify(
+          url.searchParams.get('u') || '',
+          url.searchParams.get('e') || '',
+          url.searchParams.get('s') || ''
+        );
+        if (!target) {
+          return sendJson(res, 403, { error: 'Invalid or expired relay signature.' }, corsHeaders);
+        }
+        return playbackRelay.proxy(req, res, target, corsHeaders);
+      }
+
       if (req.method === 'GET' && url.pathname.startsWith('/api/playback/availability/')) {
         const availLimit = availabilityRateLimiter.consume(extractClientKey(req));
         if (!availLimit.allowed) {
@@ -651,7 +675,7 @@ export async function createCineVaultBackend(options = {}) {
           mediaType: url.searchParams.get('mediaType') || 'MOVIE',
           hints: extractHintsFromQuery(url.searchParams)
         });
-        return sendJson(res, 200, result, corsHeaders);
+        return sendJson(res, 200, playbackRelay.wrapOutcome(result, playbackRelay.resolveOrigin(req)), corsHeaders);
       }
 
       if (req.method === 'GET' && url.pathname.startsWith('/api/playback/sources/')) {
@@ -710,7 +734,7 @@ export async function createCineVaultBackend(options = {}) {
             : outcome.status === PLAYBACK_STATUS.PROVIDER_UNAVAILABLE
               ? 503
               : 404;
-        return sendJson(res, statusCode, outcome, corsHeaders);
+        return sendJson(res, statusCode, playbackRelay.wrapOutcome(outcome, playbackRelay.resolveOrigin(req)), corsHeaders);
       }
 
       const seriesMatch = url.pathname.match(/^\/api\/playback\/series\/([^/]+)\/(seasons|episodes)$/);

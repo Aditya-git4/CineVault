@@ -20,10 +20,11 @@ Android app (CineVault)
 cinevault-backend  (Node, port 8080, private)
    ├── MovieBox / MX Player / AniFlow / HiAnime   (optional upstreams)
    ├── TUI provider                               (optional Rust)
-   └── AniWorld provider  ──►  cinevault-aniworld-provider (Python, port 8095, private)
-                                   │
-                                   └── aniworld package → aniworld.to / serienstream.to
-                                                          → VOE / Vidoza / Vidmoly / Filemoon
+   ├── AniWorld provider  ──►  cinevault-aniworld-provider (Python, port 8095, private)
+   │                                │
+   │                                └── aniworld package → aniworld.to / serienstream.to
+   │                                                       → VOE / Vidoza / Vidmoly / Filemoon
+   └── /api/playback/relay  ──►  same sidecar (VPN namespace) ──► stream CDN
 ```
 
 Two independent halves:
@@ -119,13 +120,38 @@ server-side bot/geo protection, not a bug in CineVault.
 
 The Compose stack therefore starts a **Gluetun** container
 (`cinevault-aniworld-vpn`) and runs the AniWorld sidecar inside its network
-namespace. Only the sidecar's short extraction requests leave through the VPN;
-**video never does**, so free-tier bandwidth is effectively unlimited.
+namespace, so extraction requests leave through the VPN.
 
 Verified from this exact setup: a **ProtonVPN free (Netherlands)** exit IP made
 `aniworld.to` return **200**, search return real titles, and `/sources` return a
 playable VOE HLS URL. ProtonVPN free has no data cap and needs no config file —
 just the OpenVPN/IKEv2 credential pair above.
+
+### Why there is a relay (and why video now uses the VPN)
+
+Hoster tokens are **bound to the IP that extracted them**. The same VOE URL
+returned **200** from the Dutch VPN and **403** from AWS Mumbai *and* from an
+Indian residential IP. A phone therefore cannot play the raw URL directly.
+
+`cinevault-backend` re-exposes AniWorld sources as **signed, expiring**
+`/api/playback/relay` URLs (HMAC, default 6 h) and proxies the bytes through the
+sidecar's VPN namespace:
+
+```
+phone → Cloudflare tunnel → backend → sidecar (VPN) → CDN
+```
+
+HLS manifests are rewritten recursively (variant playlists, AES keys, init maps,
+segments), so the player never needs to reach a raw CDN URL. The signature is
+the access control, which is why ExoPlayer can fetch segments without a
+Firebase header; only URLs returned by a provider are ever wrapped, and the
+sidecar independently rejects private/loopback targets.
+
+Practical consequence: **video now traverses the VPN and your EC2 instance**
+(ProtonVPN free has no data cap, but EC2 egress is ~$0.09/GB after the free
+tier). Keep `PLAYBACK_RELAY_TTL_SECONDS` at 6 h unless you have a reason to
+change it. If a proxy ever drops the `Host` header, set `PUBLIC_BASE_URL` to
+your tunnel origin and the relay will use it.
 
 Leave `MOVIEBOX_BASE_URL`, `MXPLAYER_BASE_URL`, `ANIFLOW_BASE_URL`,
 `HIANIME_BASE_URL` and `TUI_PROVIDER_BASE_URL` **blank** unless you actually
@@ -341,6 +367,9 @@ them longer produces dead links.
 | Search/extraction returns **403** | site blocks the egress IP | confirm `cinevault-aniworld-vpn` is healthy and the sidecar shows a Dutch exit IP (see step 4). Datacenter IPs without the VPN are always blocked. |
 | VPN container `unhealthy` / stuck connecting | wrong OpenVPN credentials or provider blocked | verify `PROTONVPN_OPENVPN_USER/PASSWORD` (OpenVPN pair, not account login); try another `ANIWORLD_VPN_SERVER_COUNTRIES` |
 | 403 when the player opens the stream | CDN wants a referer | the adapter already sends `Referer`; if it persists, try a different hoster order |
+| Player gets **403** on `/api/playback/relay?...` | signature expired or truncated | the URL is time-limited (`PLAYBACK_RELAY_TTL_SECONDS`); re-resolve sources. Do not hand-edit the query string. |
+| Player gets **502** on `/api/playback/relay?...` | sidecar could not fetch the CDN URL | check `docker logs cinevault-aniworld-provider`; confirm the VPN is healthy and the extracted URL is still fresh |
+| Relay URLs point at `cinevault-backend:8080` | proxy dropped `Host` | set `PUBLIC_BASE_URL=https://<your-tunnel-or-domain>` in `.env` and recreate the backend |
 | Playback returns `AUTHENTICATION_REQUIRED` | `REQUIRE_PLAYBACK_AUTH=true` without a Firebase token | sign in in the app, or set it to `false` for personal use |
 | Movies/series rows empty | TMDB token missing/invalid | set `TMDB_READ_TOKEN`, restart backend |
 | Compose refuses to start backend | missing Firebase bind-mount file | do step 3 Path A |

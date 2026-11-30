@@ -19,14 +19,19 @@ Design notes
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 import secrets
+import socket
 import threading
 import time
 from typing import Any
+from urllib.parse import urlparse
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from curl_cffi import requests as cffi_requests
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.responses import StreamingResponse
 
 # --------------------------------------------------------------------------- #
 # Configuration
@@ -429,3 +434,144 @@ def sources(
         }
 
     return cached(cache_key, SOURCE_TTL_SECONDS, load)
+
+
+# --------------------------------------------------------------------------- #
+# VPN relay fetch
+# --------------------------------------------------------------------------- #
+#
+# AniWorld hosters (VOE, Filemoon, ...) bind their stream tokens to the IP that
+# extracted them — the VPN egress. The phone cannot fetch those URLs directly
+# from its own IP. The backend therefore proxies playback through this endpoint:
+# we fetch here (inside the VPN network namespace) and stream the bytes back.
+#
+# SECURITY: internal-token protected, SSRF-filtered, and only ever called by
+# cinevault-backend with HMAC-signed URLs. Never expose this port publicly.
+
+_FETCH_FORWARD_HEADERS = (
+    "content-type",
+    "content-length",
+    "content-range",
+    "accept-ranges",
+    "cache-control",
+    "etag",
+    "last-modified",
+)
+
+
+def _validated_fetch_target(target: str) -> str:
+    parsed = urlparse(target)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise HTTPException(400, "url must be an absolute http(s) URL")
+    try:
+        infos = socket.getaddrinfo(parsed.hostname, None)
+    except socket.gaierror as exc:
+        raise HTTPException(400, f"unresolvable host: {exc}")
+    for info in infos:
+        try:
+            ip = ipaddress.ip_address(info[4][0])
+        except ValueError:
+            continue
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+            raise HTTPException(400, "private/loopback addresses are blocked")
+    return target
+
+
+def _referer_candidates(target: str) -> list[str]:
+    """Referers to try, best first. VOE/Filemoon tokens usually ignore it, but
+    some CDN edges 403 without a plausible one; the extraction origin is the
+    safest default and the hoster's own site is the fallback."""
+    host = (urlparse(target).hostname or "").lower()
+    candidates = ["https://aniworld.to/", "https://serienstream.to/"]
+    if any(marker in host for marker in ("voe", "cloudwindow")):
+        candidates.insert(0, "https://voe.sx/")
+    elif any(marker in host for marker in ("filemoon", "owphbf", "sprintcdn")):
+        candidates.insert(0, "https://filemoon.sx/")
+    elif any(marker in host for marker in ("dood", "cloudatacdn")):
+        candidates.insert(0, "https://dood.ws/")
+    candidates.append("")
+    return candidates
+
+
+def _open_upstream(target: str, range_header: str | None):
+    """Fetch the CDN URL, retrying with alternate referers on bot rejections."""
+    base_headers = {"Accept": "*/*"}
+    if range_header:
+        base_headers["Range"] = range_header
+
+    last = None
+    for referer in _referer_candidates(target):
+        headers = dict(base_headers)
+        if referer:
+            headers["Referer"] = referer
+        try:
+            upstream = cffi_requests.get(
+                target,
+                headers=headers,
+                stream=True,
+                timeout=60,
+                impersonate="chrome",
+                allow_redirects=True,
+            )
+        except Exception:  # noqa: BLE001 - try the next referer
+            last = None
+            continue
+        if upstream.status_code in (401, 403):
+            last = upstream
+            try:
+                upstream.close()
+            except Exception:  # noqa: BLE001 - best-effort cleanup
+                pass
+            continue
+        return upstream
+    return last
+
+
+@app.get("/api/aniworld/fetch")
+def fetch(
+    request: Request,
+    url: str = Query(""),
+    _: None = Depends(require_token),
+) -> StreamingResponse:
+    ensure_ready()
+    target = _validated_fetch_target(url.strip())
+
+    try:
+        upstream = _open_upstream(target, request.headers.get("range"))
+    except Exception as exc:  # noqa: BLE001 - report upstream failures as 502
+        raise HTTPException(502, f"upstream fetch failed: {type(exc).__name__}: {exc}")
+    if upstream is None:
+        raise HTTPException(502, "upstream fetch failed: no response")
+    if upstream.status_code in (401, 403):
+        status = upstream.status_code
+        try:
+            upstream.close()
+        except Exception:  # noqa: BLE001 - best-effort cleanup
+            pass
+        raise HTTPException(502, f"upstream rejected every referer with HTTP {status}")
+
+    response_headers = {}
+    for name in _FETCH_FORWARD_HEADERS:
+        value = upstream.headers.get(name)
+        if value:
+            response_headers[name] = value
+    # HLS playlists can redirect; relative segment URIs resolve against the
+    # final URL, so tell the backend where the bytes actually came from.
+    response_headers["X-Upstream-Url"] = str(getattr(upstream, "url", "") or target)
+
+    def iterator():
+        try:
+            for chunk in upstream.iter_content(65536):
+                if chunk:
+                    yield chunk
+        finally:
+            try:
+                upstream.close()
+            except Exception:  # noqa: BLE001 - best-effort cleanup
+                pass
+
+    return StreamingResponse(
+        iterator(),
+        status_code=upstream.status_code,
+        headers=response_headers,
+    )
