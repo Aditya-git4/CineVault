@@ -90,6 +90,16 @@ NODE_ENV=production
 # --- Catalogue: movies + TV series (free key from https://www.themoviedb.org/settings/api)
 TMDB_READ_TOKEN=eyJhbGciOi...your-TMDB-v4-read-token
 
+# --- AniWorld egress VPN (REQUIRED — see "Geo-blocking" below)
+# Get this pair from https://account.proton.me -> Account -> OpenVPN / IKEv2 username.
+# It is NOT your Proton account email/password.
+PROTONVPN_OPENVPN_USER=<openvpn username>
+PROTONVPN_OPENVPN_PASSWORD=<openvpn password>
+ANIWORLD_VPN_SERVICE_PROVIDER=protonvpn
+ANIWORLD_VPN_TYPE=openvpn
+ANIWORLD_VPN_FREE_ONLY=on
+ANIWORLD_VPN_SERVER_COUNTRIES=Netherlands
+
 # --- AniWorld provider (this is what makes playback work)
 ANIWORLD_PROVIDER_ENABLED=true
 ANIWORLD_PROVIDER_BASE_URL=http://cinevault-aniworld-provider:8095
@@ -101,9 +111,29 @@ ANIWORLD_INCLUDE_MOVIES=false
 REQUIRE_PLAYBACK_AUTH=false
 ```
 
+### Geo-blocking (read this before you wonder why playback fails)
+
+`aniworld.to` and `serienstream.to` return **HTTP 403** to datacenter IPs —
+including AWS `ap-south-1` (Mumbai) — even with browser impersonation. This is
+server-side bot/geo protection, not a bug in CineVault.
+
+The Compose stack therefore starts a **Gluetun** container
+(`cinevault-aniworld-vpn`) and runs the AniWorld sidecar inside its network
+namespace. Only the sidecar's short extraction requests leave through the VPN;
+**video never does**, so free-tier bandwidth is effectively unlimited.
+
+Verified from this exact setup: a **ProtonVPN free (Netherlands)** exit IP made
+`aniworld.to` return **200**, search return real titles, and `/sources` return a
+playable VOE HLS URL. ProtonVPN free has no data cap and needs no config file —
+just the OpenVPN/IKEv2 credential pair above.
+
 Leave `MOVIEBOX_BASE_URL`, `MXPLAYER_BASE_URL`, `ANIFLOW_BASE_URL`,
 `HIANIME_BASE_URL` and `TUI_PROVIDER_BASE_URL` **blank** unless you actually
 deploy those upstreams. Blank = disabled, no latency, no errors.
+
+> MovieBox is the exception if you deploy it: `moviebox.ph`'s API hosts
+> (`*.aoneroom.com`) are reachable from India, so it needs **no VPN**. See
+> `env.ec2.example` and the `--profile moviebox` instructions.
 
 ---
 
@@ -154,7 +184,10 @@ From `/opt/cinevault/backend`:
 docker compose -f docker-compose.ec2.yml --profile quick-tunnel --profile aniworld up -d --build
 ```
 
-First build takes 5–10 minutes (Chromium is the slow part). Watch it:
+This starts three AniWorld-related containers: the Gluetun VPN
+(`cinevault-aniworld-vpn`), the sidecar (`cinevault-aniworld-provider`, sharing
+the VPN's network namespace), and the backend. First build takes 5–10 minutes
+(Chromium is the slow part). Watch it:
 
 ```bash
 docker compose -f docker-compose.ec2.yml logs -f --tail=50
@@ -163,9 +196,24 @@ docker compose -f docker-compose.ec2.yml logs -f --tail=50
 You want:
 
 ```
+cinevault-aniworld-vpn       | ... VPN connection successful / Public IP address is ...
 cinevault-backend            | [CineVault] listening on ...
 cinevault-aniworld-provider  | Uvicorn running on http://0.0.0.0:8095
 cinevault-cloudflared        | ... https://<random>.trycloudflare.com
+```
+
+Confirm the sidecar is really exiting through the VPN (should be a Dutch IP):
+
+```bash
+docker compose -f docker-compose.ec2.yml exec cinevault-aniworld-provider \
+  curl -s https://ipinfo.io/json | grep -E '"ip"|"country"'
+```
+
+If the VPN container is stuck connecting, check its logs and verify the
+OpenVPN credentials:
+
+```bash
+docker compose -f docker-compose.ec2.yml logs --tail=80 cinevault-aniworld-vpn
 ```
 
 Get your HTTPS URL:
@@ -290,6 +338,8 @@ them longer produces dead links.
 | `status: unhealthy`, `aniworld package unavailable` | pip/browser install failed during build | `docker compose build --no-cache cinevault-aniworld-provider` |
 | Availability always `NO_PROVIDER_MATCH` | title not on AniWorld/SerienStream | normal; provider is anime/series only |
 | `NO_STREAM_FOUND` with `attempts` all failed | hoster down or CAPTCHA | reorder `ANIWORLD_HOSTER_ORDER`, retry; check sidecar logs |
+| Search/extraction returns **403** | site blocks the egress IP | confirm `cinevault-aniworld-vpn` is healthy and the sidecar shows a Dutch exit IP (see step 4). Datacenter IPs without the VPN are always blocked. |
+| VPN container `unhealthy` / stuck connecting | wrong OpenVPN credentials or provider blocked | verify `PROTONVPN_OPENVPN_USER/PASSWORD` (OpenVPN pair, not account login); try another `ANIWORLD_VPN_SERVER_COUNTRIES` |
 | 403 when the player opens the stream | CDN wants a referer | the adapter already sends `Referer`; if it persists, try a different hoster order |
 | Playback returns `AUTHENTICATION_REQUIRED` | `REQUIRE_PLAYBACK_AUTH=true` without a Firebase token | sign in in the app, or set it to `false` for personal use |
 | Movies/series rows empty | TMDB token missing/invalid | set `TMDB_READ_TOKEN`, restart backend |
@@ -311,6 +361,11 @@ docker compose -f docker-compose.ec2.yml logs cinevault-aniworld-provider | grep
   the sidecar is reachable from the internet, only from `cinevault-backend`.
 - The internal token is the only credential between backend and sidecar. Rotate
   it by changing `.env` and recreating both containers.
+- `PROTONVPN_OPENVPN_USER/PASSWORD` live only in `.env` (mode `600`) and are
+  read by the Gluetun container. They are the revocable OpenVPN/IKEv2 pair, not
+  your Proton account login. Rotate them at `account.proton.me` if leaked.
+- The sidecar shares the VPN's network namespace, so its port `8095` is served
+  by `cinevault-aniworld-vpn` and remains internal-only. Nothing is published.
 - `/health` and `/api/playback/providers` are public on your tunnel. If the URL
   leaks, anyone can see provider names. Set `CORS_ALLOWED_ORIGINS` if you add a
   web client, and consider a named tunnel with Cloudflare Access.

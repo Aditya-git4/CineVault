@@ -155,6 +155,45 @@ test('MovieBoxProvider resolves both moviebox-internal-api and Moviebox-API2 str
   assert.equal(resolved2.subtitles[0].language, 'es');
 });
 
+test('MovieBoxProvider accepts the flat /stream/{id} schema with signCookie headers', async () => {
+  // moviebox-internal-api `/stream/{id}` returns a single flat object (not `streams: []`).
+  const flatFetch = async (url) => {
+    const u = String(url);
+    if (u.includes('/play-info-v2/') || u.includes('/play-info/')) {
+      return makeJsonResponse({ detail: 'not found' }, 404);
+    }
+    if (u.includes('/stream/mb-303')) {
+      return makeJsonResponse({
+        url: 'https://cdn.example.com/mb-303.m3u8',
+        cookie: 'signCookie=abc123',
+        duration: 5400,
+        subtitles: [{ lan: 'en', lanName: 'English', url: 'https://cdn.example.com/mb-303.en.vtt' }],
+        isHls: true,
+        streamId: 'vid-303',
+        qualityList: ['1080p'],
+        referer: 'https://sportslive.wine',
+        headers: {
+          'User-Agent': 'ExoPlayerLib/2.19.1',
+          Cookie: 'signCookie=abc123',
+          Referer: 'https://sportslive.wine'
+        }
+      });
+    }
+    return makeJsonResponse({}, 404);
+  };
+
+  const provider = new MovieBoxProvider({ baseUrl: 'http://mb-internal.local', fetchImpl: flatFetch });
+  const resolved = await provider.resolveSources({ externalId: 'mb-303' });
+  assert.equal(resolved.status, PLAYBACK_STATUS.AVAILABLE);
+  assert.equal(resolved.sources.length, 1);
+  assert.equal(resolved.sources[0].uri, 'https://cdn.example.com/mb-303.m3u8');
+  assert.equal(resolved.sources[0].format, 'HLS');
+  assert.equal(resolved.sources[0].streamId, 'vid-303');
+  assert.equal(resolved.sources[0].headers.Cookie, 'signCookie=abc123');
+  assert.equal(resolved.sources[0].headers.Referer, 'https://sportslive.wine');
+  assert.equal(resolved.subtitles[0].label, 'English');
+});
+
 test('MXPlayerProvider extracts non-DRM HLS/DASH streams and strictly rejects DRM or subscription titles', async () => {
   const fetchMock = async (url) => {
     const u = String(url);

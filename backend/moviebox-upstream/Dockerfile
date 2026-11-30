@@ -22,6 +22,10 @@ RUN if [ -f requirements.txt ]; then \
 
 COPY --chown=moviebox:moviebox . .
 
+# The upstream lazily writes `local_history.json` beside its sources, and WORKDIR
+# itself is created root-owned. Make /app writable by the runtime user.
+RUN chown -R moviebox:moviebox /app
+
 USER moviebox
 
 ENV PYTHONUNBUFFERED=1

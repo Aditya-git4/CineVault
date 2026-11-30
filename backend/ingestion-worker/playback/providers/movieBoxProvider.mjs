@@ -229,7 +229,26 @@ export class MovieBoxProvider {
     }
 
     const root = winning.data || winning;
-    if (root.limited === true && (!root.streams || root.streams.length === 0)) {
+
+    // moviebox-internal-api `/stream/{id}` returns a FLAT descriptor:
+    //   { url, cookie, duration, subtitles, isHls, streamId, referer, headers }
+    // while `/play-info*` variants wrap a list:
+    //   { streams | sources | list | downloads: [...] }.
+    // Normalize both shapes so a single flat object is treated as one stream.
+    const flatUrl = root.url || root.playUrl || root.streamUrl || root.src;
+    const rawStreams = Array.isArray(root.streams)
+      ? root.streams
+      : Array.isArray(root.sources)
+        ? root.sources
+        : Array.isArray(root.list)
+          ? root.list
+          : Array.isArray(root.downloads)
+            ? root.downloads
+            : flatUrl
+              ? [root]
+              : [];
+
+    if (root.limited === true && rawStreams.length === 0) {
       return {
         status: PLAYBACK_STATUS.AUTHENTICATION_REQUIRED,
         sources: [],
@@ -238,8 +257,16 @@ export class MovieBoxProvider {
       };
     }
 
-    const rawStreams = root.streams || root.sources || root.list || root.downloads || [];
-    const normalized = (Array.isArray(rawStreams) ? rawStreams : [])
+    // MovieBox CDNs gate media behind `signCookie`. The upstream exposes it both as
+    // a top-level `cookie` and inside `headers.Cookie`; forward it when only the
+    // top-level field is present (other compatible backends may omit `headers`).
+    const sharedHeaders = { ...(root.headers || {}) };
+    const cookieValue = String(root.cookie || root.signCookie || '').trim();
+    if (cookieValue && !Object.keys(sharedHeaders).some((k) => k.toLowerCase() === 'cookie')) {
+      sharedHeaders.Cookie = cookieValue;
+    }
+
+    const normalized = rawStreams
       .map((s) => normalizeSource({
         provider: this.displayName,
         uri: s.url || s.playUrl || s.streamUrl || s.src || s.uri,
@@ -250,7 +277,7 @@ export class MovieBoxProvider {
         codec: s.codec || s.videoCodec || '',
         sizeLabel: s.sizeLabel || s.size || '',
         audioLanguage: s.language || s.audioLanguage || 'Original',
-        headers: { ...(root.headers || {}), ...(s.headers || {}) },
+        headers: { ...sharedHeaders, ...(s.headers || {}) },
         streamId: s.id || s.streamId || '',
         isDrmProtected: Boolean(s.drm || s.isDrmProtected || s.drmProtected)
       }))

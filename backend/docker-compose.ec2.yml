@@ -150,9 +150,61 @@ services:
     mem_limit: 512m
     logging: *default-logging
 
+  # Optional WireGuard/OpenVPN egress gateway for the AniWorld sidecar.
+  #
+  # Why this exists: aniworld.to and serienstream.to hard-block datacenter IPs
+  # (AWS ap-south-1 receives HTTP 403 even with browser impersonation). In testing,
+  # a ProtonVPN free-tier Dutch exit IP returned HTTP 200 and full stream extraction
+  # worked. ProtonVPN free has no data cap; the credentials are the OpenVPN/IKEv2
+  # pair from account.proton.me (NOT the account email/password).
+  #
+  # The AniWorld sidecar joins this container's network namespace
+  # (`network_mode: service:cinevault-aniworld-vpn`), so ALL of its HTTP + Chromium
+  # traffic is tunnelled. Video never traverses the VPN — only the short
+  # metadata/extraction requests do, so free-tier bandwidth is effectively unlimited.
+  #
+  # The `cinevault-aniworld-provider` network alias keeps ANIWORLD_PROVIDER_BASE_URL
+  # (http://cinevault-aniworld-provider:8095) unchanged for cinevault-backend.
+  #
+  # Start ONLY with: docker compose -f docker-compose.ec2.yml --profile aniworld up -d --build
+  cinevault-aniworld-vpn:
+    profiles: ["aniworld"]
+    image: qmcgaw/gluetun:latest
+    container_name: cinevault-aniworld-vpn
+    restart: unless-stopped
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    environment:
+      - VPN_SERVICE_PROVIDER=${ANIWORLD_VPN_SERVICE_PROVIDER:-protonvpn}
+      - VPN_TYPE=${ANIWORLD_VPN_TYPE:-openvpn}
+      - OPENVPN_USER=${PROTONVPN_OPENVPN_USER:-}
+      - OPENVPN_PASSWORD=${PROTONVPN_OPENVPN_PASSWORD:-}
+      - FREE_ONLY=${ANIWORLD_VPN_FREE_ONLY:-on}
+      - SERVER_COUNTRIES=${ANIWORLD_VPN_SERVER_COUNTRIES:-Netherlands}
+      - TZ=${TZ:-UTC}
+    networks:
+      cinevault_internal:
+        aliases:
+          # Backend reaches the sidecar through this alias; because the sidecar
+          # shares this namespace, the port is served here.
+          - cinevault-aniworld-provider
+    healthcheck:
+      # Gluetun ships this healthcheck; declared explicitly so
+      # `depends_on: condition: service_healthy` gates the sidecar on a live tunnel.
+      test: ["CMD-SHELL", "/gluetun-entrypoint healthcheck"]
+      interval: 15s
+      timeout: 5s
+      start_period: 30s
+      retries: 5
+    mem_limit: 256m
+    logging: *default-logging
+
   # Optional Python AniWorld provider (AniWorld + SerienStream hoster extraction).
   # Start ONLY with: docker compose -f docker-compose.ec2.yml --profile aniworld up -d --build
   # Internal-only port 8095 — NEVER publicly exposed. Requires a >=16-char token.
+  # Runs inside the VPN's network namespace so geo-blocked sites become reachable.
   cinevault-aniworld-provider:
     profiles: ["aniworld"]
     build:
@@ -160,8 +212,11 @@ services:
       dockerfile: Dockerfile
     container_name: cinevault-aniworld-provider
     restart: unless-stopped
-    expose:
-      - "8095"
+    # Share the VPN container's network stack instead of the bridge directly.
+    network_mode: "service:cinevault-aniworld-vpn"
+    depends_on:
+      cinevault-aniworld-vpn:
+        condition: service_healthy
     environment:
       - ANIWORLD_PROVIDER_INTERNAL_TOKEN=${ANIWORLD_PROVIDER_INTERNAL_TOKEN:-}
       - ANIWORLD_HOSTER_ORDER=${ANIWORLD_HOSTER_ORDER:-Vidoza,Vidmoly,VOE,Filemoon,Doodstream}
@@ -181,8 +236,6 @@ services:
       timeout: 10s
       start_period: 45s
       retries: 3
-    networks:
-      - cinevault_internal
     mem_limit: 1536m
     logging: *default-logging
 
