@@ -157,9 +157,13 @@ Leave `MOVIEBOX_BASE_URL`, `MXPLAYER_BASE_URL`, `ANIFLOW_BASE_URL`,
 `HIANIME_BASE_URL` and `TUI_PROVIDER_BASE_URL` **blank** unless you actually
 deploy those upstreams. Blank = disabled, no latency, no errors.
 
-> MovieBox is the exception if you deploy it: `moviebox.ph`'s API hosts
-> (`*.aoneroom.com`) are reachable from India, so it needs **no VPN**. See
-> `env.ec2.example` and the `--profile moviebox` instructions.
+> **MovieBox status (verified 2026-11):** the public upstream returns the same
+> anti-piracy placeholder MP4 for every title, in every region, and its
+> `/resource-position/v2` recovery endpoint returns an empty list for guest
+> sessions. The CineVault adapter now detects and rejects that clip, so movies
+> fail with `NO_STREAM_FOUND` instead of playing a 23-second notice. Leave
+> `MOVIEBOX_BASE_URL` blank until a working upstream (or a VIP account) is
+> available; anime/series via AniWorld are unaffected.
 
 ---
 

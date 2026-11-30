@@ -18,6 +18,23 @@ import {
 } from '../types.mjs';
 import { sanitizeProviderId, selectUnambiguousMatch } from '../mediaIdMatcher.mjs';
 
+// MovieBox injects an anti-piracy "upgrade" clip in place of real media. The
+// upstream's own recovery endpoint currently returns an empty list, so these
+// URLs must never be presented as a playable movie.
+const ANTI_PIRACY_PATTERNS = [
+  /notice\.mp4/i,
+  /macdn\.aoneroom\.com\/other\//i,
+  /80da52722ee7de7a4303290af6783424/i,
+  /1c7de0bd3393702d9191801f15f88f8d/i,
+  /9a0461bc39da389663bf3dbb17091d3f/i,
+  /b164fbfb4347792950bdfbfb563d39d9/i
+];
+
+export function isAntiPiracyPlaceholder(uri) {
+  const value = String(uri || '');
+  return ANTI_PIRACY_PATTERNS.some((pattern) => pattern.test(value));
+}
+
 export class MovieBoxProvider {
   constructor({
     baseUrl = '',
@@ -283,7 +300,15 @@ export class MovieBoxProvider {
       }))
       .filter(Boolean);
 
-    const playable = normalized.filter((s) => s.supported);
+    const playable = normalized.filter((s) => s.supported && !isAntiPiracyPlaceholder(s.uri));
+    if (playable.length === 0 && normalized.some((s) => isAntiPiracyPlaceholder(s.uri))) {
+      return {
+        status: PLAYBACK_STATUS.NO_STREAM_FOUND,
+        sources: [],
+        subtitles: [],
+        message: 'MovieBox returned its anti-piracy placeholder clip instead of the title; this upstream currently exposes no real movie stream.'
+      };
+    }
     if (normalized.length > 0 && playable.length === 0) {
       const anyDrm = normalized.some((s) => s.isDrmProtected);
       return {
