@@ -158,7 +158,7 @@ export class AniWorldProvider {
     }
 
     const mediaType = String(target?.mediaType || 'ANIME').toUpperCase();
-    const queries = [target.title, target.originalTitle]
+    const queries = [target.title, target.originalTitle, ...(target.alternateTitles || [])]
       .map((q) => String(q || '').trim())
       .filter((q, idx, arr) => Boolean(q) && arr.indexOf(q) === idx);
 
