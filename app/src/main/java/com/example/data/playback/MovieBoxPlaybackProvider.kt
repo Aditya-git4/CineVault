@@ -360,6 +360,7 @@ class MovieBoxPlaybackProvider(
         movieboxIdHint: String = "",
         externalIds: ExternalIdSet = ExternalIdSet(),
         status: String = "",
+        alternateTitles: List<String> = emptyList(),
         firebaseIdToken: String? = null
     ): Result<PlaybackAvailabilityResult> = withContext(Dispatchers.IO) {
         runCatching {
@@ -380,6 +381,11 @@ class MovieBoxPlaybackProvider(
                 if (externalIds.malId.isNotBlank()) add("malId=${URLEncoder.encode(externalIds.malId, "UTF-8")}")
                 if (externalIds.mxplayerId.isNotBlank()) add("mxplayerId=${URLEncoder.encode(externalIds.mxplayerId, "UTF-8")}")
                 if (externalIds.hianimeId.isNotBlank()) add("hianimeId=${URLEncoder.encode(externalIds.hianimeId, "UTF-8")}")
+                if (alternateTitles.isNotEmpty()) {
+                    alternateTitles.filter { it.isNotBlank() }.distinct().forEach { alt ->
+                        add("alternateTitles=${URLEncoder.encode(alt, "UTF-8")}")
+                    }
+                }
             }.joinToString("&")
             val resp = executeGet("$base/api/playback/availability/$encodedMediaId?$params", firebaseIdToken.orEmpty())
             if (resp.code == 401 || resp.code == 403) {
@@ -409,6 +415,7 @@ class MovieBoxPlaybackProvider(
         originalTitle: String = "",
         releaseYear: String = "",
         externalIds: ExternalIdSet = ExternalIdSet(),
+        alternateTitles: List<String> = emptyList(),
         firebaseIdToken: String? = null
     ): StreamResolutionOutcome = withContext(Dispatchers.IO) {
         try {
@@ -431,6 +438,11 @@ class MovieBoxPlaybackProvider(
                 if (externalIds.malId.isNotBlank()) add("malId=${URLEncoder.encode(externalIds.malId, "UTF-8")}")
                 if (externalIds.mxplayerId.isNotBlank()) add("mxplayerId=${URLEncoder.encode(externalIds.mxplayerId, "UTF-8")}")
                 if (externalIds.hianimeId.isNotBlank()) add("hianimeId=${URLEncoder.encode(externalIds.hianimeId, "UTF-8")}")
+                if (alternateTitles.isNotEmpty()) {
+                    alternateTitles.filter { it.isNotBlank() }.distinct().forEach { alt ->
+                        add("alternateTitles=${URLEncoder.encode(alt, "UTF-8")}")
+                    }
+                }
             }.joinToString("&")
             val url = if (params.isNotBlank()) {
                 "$base/api/playback/sources/$encodedMediaId?$params"

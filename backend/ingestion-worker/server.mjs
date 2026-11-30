@@ -180,7 +180,8 @@ function extractHintsFromQuery(searchParams) {
     movieboxId: searchParams.get('movieboxId') || '',
     mxplayerId: searchParams.get('mxplayerId') || '',
     hianimeId: searchParams.get('hianimeId') || '',
-    aniworldId: searchParams.get('aniworldId') || ''
+    aniworldId: searchParams.get('aniworldId') || '',
+    alternateTitles: searchParams.getAll('alternateTitles').filter(Boolean)
   };
 }
 

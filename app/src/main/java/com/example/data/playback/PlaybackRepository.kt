@@ -131,6 +131,7 @@ class PlaybackRepository(
                     movieboxIdHint = resolveKnownMovieBoxId(detail).orEmpty(),
                     externalIds = mergedIds,
                     status = status,
+                    alternateTitles = item.alternateTitles,
                     firebaseIdToken = idToken
                 )
                 val cloudResult = cloudOutcome.getOrNull()
@@ -290,6 +291,7 @@ class PlaybackRepository(
                     originalTitle = originalTitle,
                     releaseYear = releaseYear,
                     externalIds = externalIds,
+                    alternateTitles = item.alternateTitles,
                     firebaseIdToken = idToken
                 )
                 // If an authenticated user's cached Firebase ID token was rejected (e.g. expired),
@@ -312,6 +314,7 @@ class PlaybackRepository(
                             originalTitle = originalTitle,
                             releaseYear = releaseYear,
                             externalIds = externalIds,
+                            alternateTitles = item.alternateTitles,
                             firebaseIdToken = refreshedToken
                         )
                     }

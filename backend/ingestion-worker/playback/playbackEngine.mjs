@@ -131,6 +131,7 @@ export class PlaybackEngine {
       releaseYear,
       releaseDate,
       mediaType: normType,
+      alternateTitles: hints.alternateTitles || [],
       ...knownIds
     };
 
@@ -287,7 +288,7 @@ export class PlaybackEngine {
     }
 
     const knownIds = await this.idMatcher.getKnownExternalIds(mediaId, hints);
-    const target = { mediaId, title, originalTitle, releaseYear, mediaType: normType, ...knownIds };
+    const target = { mediaId, title, originalTitle, releaseYear, mediaType: normType, alternateTitles: hints.alternateTitles || [], ...knownIds };
 
     const allSources = [];
     const allSubtitles = [];
