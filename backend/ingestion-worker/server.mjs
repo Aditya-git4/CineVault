@@ -7,6 +7,7 @@ import { MovieBoxProvider } from './playback/providers/movieBoxProvider.mjs';
 import { MXPlayerProvider } from './playback/providers/mxPlayerProvider.mjs';
 import { AniFlowProvider } from './playback/providers/aniFlowProvider.mjs';
 import { HiAnimeProvider } from './playback/providers/hiAnimeProvider.mjs';
+import { AniWorldProvider } from './playback/providers/aniWorldProvider.mjs';
 import { TuiProvider } from './playback/providers/tuiProvider.mjs';
 import { JellyfinProvider } from './playback/providers/jellyfinProvider.mjs';
 import { MetadataEnrichmentProvider } from './playback/providers/metadataEnrichmentProvider.mjs';
@@ -177,7 +178,8 @@ function extractHintsFromQuery(searchParams) {
     malId: searchParams.get('malId') || '',
     movieboxId: searchParams.get('movieboxId') || '',
     mxplayerId: searchParams.get('mxplayerId') || '',
-    hianimeId: searchParams.get('hianimeId') || ''
+    hianimeId: searchParams.get('hianimeId') || '',
+    aniworldId: searchParams.get('aniworldId') || ''
   };
 }
 
@@ -295,6 +297,13 @@ export async function createCineVaultBackend(options = {}) {
       baseUrl: env.HIANIME_BASE_URL || '',
       authToken: env.HIANIME_AUTH_TOKEN || '',
       enabled: String(env.HIANIME_ENABLED || '').toLowerCase() === 'true',
+      fetchImpl: options.fetchImpl
+    }),
+    new AniWorldProvider({
+      baseUrl: env.ANIWORLD_PROVIDER_BASE_URL || '',
+      internalToken: env.ANIWORLD_PROVIDER_INTERNAL_TOKEN || '',
+      enabled: String(env.ANIWORLD_PROVIDER_ENABLED || '').toLowerCase() === 'true',
+      timeoutMs: Number(env.ANIWORLD_PROVIDER_TIMEOUT_MS || 25000),
       fetchImpl: options.fetchImpl
     }),
     new TuiProvider({

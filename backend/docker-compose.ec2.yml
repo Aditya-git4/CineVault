@@ -10,10 +10,13 @@
 #      docker compose -f docker-compose.ec2.yml --profile quick-tunnel --profile moviebox up -d --build
 # 4. Optional Headless Rust TUI Provider (requires >=16-char TUI_PROVIDER_INTERNAL_TOKEN):
 #      docker compose -f docker-compose.ec2.yml --profile quick-tunnel --profile tui up -d --build
+# 5. Optional AniWorld Provider (Python; AniWorld + SerienStream hoster extraction):
+#      docker compose -f docker-compose.ec2.yml --profile quick-tunnel --profile aniworld up -d --build
 #
 # Security & Architecture Invariants:
-# - Application ports 8080 (cinevault-backend), 8090 (cinevault-tui-provider), and
-#   8000 (moviebox-api) are NEVER published to the host or public internet.
+# - Application ports 8080 (cinevault-backend), 8090 (cinevault-tui-provider),
+#   8095 (cinevault-aniworld-provider), and 8000 (moviebox-api) are NEVER published
+#   to the host or public internet.
 # - Quick Tunnel (`cloudflared`) exposes zero host ports and reaches cinevault-backend
 #   exclusively over the private `cinevault_internal` Docker network.
 # - Caddy (`domain-tls` profile) is strictly optional and does NOT start in Quick Tunnel mode.
@@ -145,6 +148,42 @@ services:
     networks:
       - cinevault_internal
     mem_limit: 512m
+    logging: *default-logging
+
+  # Optional Python AniWorld provider (AniWorld + SerienStream hoster extraction).
+  # Start ONLY with: docker compose -f docker-compose.ec2.yml --profile aniworld up -d --build
+  # Internal-only port 8095 — NEVER publicly exposed. Requires a >=16-char token.
+  cinevault-aniworld-provider:
+    profiles: ["aniworld"]
+    build:
+      context: ./aniworld-provider
+      dockerfile: Dockerfile
+    container_name: cinevault-aniworld-provider
+    restart: unless-stopped
+    expose:
+      - "8095"
+    environment:
+      - ANIWORLD_PROVIDER_INTERNAL_TOKEN=${ANIWORLD_PROVIDER_INTERNAL_TOKEN:-}
+      - ANIWORLD_HOSTER_ORDER=${ANIWORLD_HOSTER_ORDER:-Vidoza,Vidmoly,VOE,Filemoon,Doodstream}
+      - ANIWORLD_INCLUDE_MOVIES=${ANIWORLD_INCLUDE_MOVIES:-false}
+      - ANIWORLD_SEARCH_CACHE_SECONDS=${ANIWORLD_SEARCH_CACHE_SECONDS:-120}
+      - ANIWORLD_SOURCE_CACHE_SECONDS=${ANIWORLD_SOURCE_CACHE_SECONDS:-60}
+    volumes:
+      # No host/named volume: the sidecar only needs scratch space, and a
+      # root-owned volume at /data would break the non-root (uid 10001) user.
+      - type: tmpfs
+        target: /tmp
+        tmpfs:
+          size: 512m
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8095/"]
+      interval: 30s
+      timeout: 10s
+      start_period: 45s
+      retries: 3
+    networks:
+      - cinevault_internal
+    mem_limit: 1536m
     logging: *default-logging
 
   # Optional MovieBox FastAPI upstream (`https://github.com/solo12345689/moviebox-internal-api`).

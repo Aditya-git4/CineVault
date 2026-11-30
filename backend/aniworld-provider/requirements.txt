@@ -1,0 +1,5 @@
+# CineVault AniWorld sidecar dependencies
+# `aniworld` ships the AniWorld/SerienStream models + hoster extractors (MIT).
+aniworld>=5.7,<6
+fastapi>=0.115,<1
+uvicorn[standard]>=0.30,<1

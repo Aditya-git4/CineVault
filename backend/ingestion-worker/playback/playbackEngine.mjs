@@ -378,13 +378,10 @@ export class PlaybackEngine {
     const activeProviders = this.getEnabledProvidersForType(mediaType);
     for (const provider of activeProviders) {
       if (typeof provider.getEpisodes !== 'function') continue;
-      const extId = provider.providerCode === 'MOVIEBOX'
-        ? knownIds.movieboxId
-        : provider.providerCode === 'MXPLAYER'
-          ? knownIds.mxplayerId
-          : provider.providerCode === 'HIANIME'
-            ? knownIds.hianimeId
-            : '';
+      // Provider codes map to camelCase hint fields (MOVIEBOX -> movieboxId,
+      // ANIWORLD -> aniworldId, ...) so new providers need no edit here.
+      const hintKey = `${String(provider.providerCode || '').toLowerCase()}Id`;
+      const extId = knownIds[hintKey] || '';
       if (!extId) continue;
       try {
         const seasons = await provider.getEpisodes(extId);

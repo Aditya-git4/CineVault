@@ -217,7 +217,8 @@ export class MediaIdMatcher {
       malId: '',
       movieboxId: '',
       mxplayerId: '',
-      hianimeId: ''
+      hianimeId: '',
+      aniworldId: ''
     };
 
     // Infer canonical prefix IDs cleanly
@@ -255,6 +256,7 @@ export class MediaIdMatcher {
           if (prov === 'MAL') merged.malId = val;
           if (prov === 'ANILIST') merged.anilistId = val;
           if (prov === 'HIANIME') merged.hianimeId = val;
+          if (prov === 'ANIWORLD') merged.aniworldId = val;
           if (prov === 'IMDB') merged.imdbId = val;
           if (prov === 'TMDB') merged.tmdbId = val;
         });
@@ -271,6 +273,7 @@ export class MediaIdMatcher {
     if (hints.movieboxId) merged.movieboxId = sanitizeProviderId('MOVIEBOX', hints.movieboxId);
     if (hints.mxplayerId) merged.mxplayerId = sanitizeProviderId('MXPLAYER', hints.mxplayerId);
     if (hints.hianimeId) merged.hianimeId = sanitizeProviderId('HIANIME', hints.hianimeId);
+    if (hints.aniworldId) merged.aniworldId = sanitizeProviderId('ANIWORLD', hints.aniworldId);
 
     this.memoryMappings.set(safeId, { ...merged });
     return merged;
@@ -292,6 +295,7 @@ export class MediaIdMatcher {
       ANILIST: 'anilistId',
       MAL: 'malId',
       HIANIME: 'hianimeId',
+      ANIWORLD: 'aniworldId',
       IMDB: 'imdbId',
       TMDB: 'tmdbId'
     };
