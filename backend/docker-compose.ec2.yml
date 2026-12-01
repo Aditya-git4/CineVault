@@ -23,7 +23,7 @@
 # - Firebase Admin service-account JSON is mounted read-only from outside Git and Docker build
 #   contexts (`/opt/cinevault/backend/secrets/firebase-admin.json:/run/secrets/firebase-admin.json:ro`).
 # - Zero video transcoding runs on EC2; Android Media3 streams directly from CDNs.
-
+#
 x-logging: &default-logging
   driver: json-file
   options:
@@ -151,7 +151,6 @@ services:
     logging: *default-logging
 
   # Optional WireGuard/OpenVPN egress gateway for the AniWorld sidecar.
-  #
   # Why this exists: aniworld.to and serienstream.to hard-block datacenter IPs
   # (AWS ap-south-1 receives HTTP 403 even with browser impersonation). In testing,
   # a ProtonVPN free-tier Dutch exit IP returned HTTP 200 and full stream extraction
@@ -168,7 +167,10 @@ services:
   #
   # Start ONLY with: docker compose -f docker-compose.ec2.yml --profile aniworld up -d --build
   cinevault-aniworld-vpn:
-    profiles: ["aniworld"]
+    # Shared egress for AniWorld + AnimeTosho. AnimeTosho free DDL hosts
+    # (GoFile/BuzzHeavier/AkiraBox/MultiUp) rate-limit datacenter IPs, so the
+    # resolver and torrent bridge join this same VPN namespace.
+    profiles: ["aniworld", "animetosho"]
     image: qmcgaw/gluetun:latest
     container_name: cinevault-aniworld-vpn
     restart: unless-stopped
@@ -205,6 +207,10 @@ services:
   # Start ONLY with: docker compose -f docker-compose.ec2.yml --profile aniworld up -d --build
   # Internal-only port 8095 — NEVER publicly exposed. Requires a >=16-char token.
   # Runs inside the VPN's network namespace so geo-blocked sites become reachable.
+  #
+  # The AniWorld sidecar joins this container's network stack instead of the bridge directly.
+  # The `cinevault-aniworld-provider` network alias keeps ANIWORLD_PROVIDER_BASE_URL
+  # (http://cinevault-aniworld-provider:8095) unchanged for cinevault-backend.
   cinevault-aniworld-provider:
     profiles: ["aniworld"]
     build:
@@ -222,7 +228,8 @@ services:
       - ANIWORLD_HOSTER_ORDER=${ANIWORLD_HOSTER_ORDER:-Vidoza,Vidmoly,VOE,Filemoon,Doodstream}
       - ANIWORLD_INCLUDE_MOVIES=${ANIWORLD_INCLUDE_MOVIES:-false}
       - ANIWORLD_SEARCH_CACHE_SECONDS=${ANIWORLD_SEARCH_CACHE_SECONDS:-120}
-      - ANIWORLD_SOURCE_CACHE_SECONDS=${ANIWORLD_SOURCE_CACHE_SECONDS:-60}
+      - ANIWORLD_SOURCE_CACHE_SECONDS=${ANIWORLD_SOURCE_CACHE_SECONDS:-300}
+      - ANIWORLD_HOSTER_TIMEOUT_SECONDS=12
     volumes:
       # No host/named volume: the sidecar only needs scratch space, and a
       # root-owned volume at /data would break the non-root (uid 10001) user.
@@ -237,6 +244,78 @@ services:
       start_period: 45s
       retries: 3
     mem_limit: 1536m
+    logging: *default-logging
+
+  # Optional AnimeTosho DDL resolver (headless Chromium).
+  # Turns GoFile / BuzzHeavier / AkiraBox / MultiUp mirror pages into direct,
+  # range-capable video URLs. Internal-only port 8097; runs inside the VPN
+  # namespace. Start with: `--profile animetosho`.
+  cinevault-animetosho-resolver:
+    profiles: ["animetosho"]
+    build:
+      context: ./animetosho-resolver
+      dockerfile: Dockerfile
+    container_name: cinevault-animetosho-resolver
+    restart: unless-stopped
+    network_mode: "service:cinevault-aniworld-vpn"
+    depends_on:
+      cinevault-aniworld-vpn:
+        condition: service_healthy
+    environment:
+      - ANIMETOSHO_RESOLVER_INTERNAL_TOKEN=${ANIMETOSHO_RESOLVER_INTERNAL_TOKEN:-}
+      - ANIMETOSHO_RESOLVER_HEADLESS=${ANIMETOSHO_RESOLVER_HEADLESS:-true}
+      - ANIMETOSHO_RESOLVER_NAV_TIMEOUT_MS=${ANIMETOSHO_RESOLVER_NAV_TIMEOUT_MS:-45000}
+      - ANIMETOSHO_RESOLVER_SETTLE_MS=${ANIMETOSHO_RESOLVER_SETTLE_MS:-6000}
+      - ANIMETOSHO_RESOLVER_MAX_CONCURRENCY=${ANIMETOSHO_RESOLVER_MAX_CONCURRENCY:-2}
+      - ANIMETOSHO_RESOLVER_CACHE_SECONDS=${ANIMETOSHO_RESOLVER_CACHE_SECONDS:-600}
+    volumes:
+      - type: tmpfs
+        target: /tmp
+        tmpfs:
+          size: 1024m
+          mode: 1777
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8097/"]
+      interval: 30s
+      timeout: 10s
+      start_period: 45s
+      retries: 3
+    # Chromium is memory-hungry; two concurrent resolutions need headroom.
+    mem_limit: 2048m
+    logging: *default-logging
+
+  # Optional torrent fallback bridge (WebTorrent + HTTP range streaming).
+  # Used only when an AnimeTosho release has no working DDL mirror. Internal-only
+  # port 8098; runs inside the VPN namespace so peer traffic never leaks.
+  cinevault-torrent-bridge:
+    profiles: ["animetosho"]
+    build:
+      context: ./torrent-bridge
+      dockerfile: Dockerfile
+    container_name: cinevault-torrent-bridge
+    restart: unless-stopped
+    network_mode: "service:cinevault-aniworld-vpn"
+    depends_on:
+      cinevault-aniworld-vpn:
+        condition: service_healthy
+    environment:
+      - TORRENT_BRIDGE_INTERNAL_TOKEN=${TORRENT_BRIDGE_INTERNAL_TOKEN:-}
+      - TORRENT_BRIDGE_PORT=8098
+      - TORRENT_IDLE_TTL_SECONDS=${TORRENT_IDLE_TTL_SECONDS:-1800}
+      - TORRENT_METADATA_TIMEOUT_MS=${TORRENT_METADATA_TIMEOUT_MS:-60000}
+    volumes:
+      - type: tmpfs
+        target: /data
+        tmpfs:
+          size: 1024m
+          mode: 1777
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8098/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      start_period: 20s
+      retries: 3
+    mem_limit: 1024m
     logging: *default-logging
 
   # Optional MovieBox FastAPI upstream (`https://github.com/solo12345689/moviebox-internal-api`).

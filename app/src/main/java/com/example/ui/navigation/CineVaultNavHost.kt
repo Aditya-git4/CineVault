@@ -434,6 +434,7 @@ fun CineVaultAppShell(
                                 externalIds = cachedItem?.externalIds ?: com.example.data.model.ExternalIdSet(),
                                 originalTitle = cachedItem?.originalTitle.orEmpty(),
                                 releaseYear = cachedItem?.releaseYear.orEmpty(),
+                                alternateTitles = cachedItem?.alternateTitles.orEmpty(),
                                 onExit = { navController.popBackStack() }
                             )
                         }

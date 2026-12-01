@@ -1,0 +1,59 @@
+# CineVault Torrent Bridge
+
+Internal-only fallback used when an AnimeTosho release has **no working DDL
+mirror**. It turns a magnet URI into a seekable HTTP video stream that
+`PlaybackEngine` can hand to ExoPlayer.
+
+```
+phone -> backend relay -> torrent bridge -> BitTorrent swarm (via VPN)
+```
+
+## Endpoints
+
+All endpoints except `/` require `X-Internal-Token` matching
+`TORRENT_BRIDGE_INTERNAL_TOKEN` (minimum 16 characters).
+
+- `GET /` — readiness probe (used by Docker healthcheck).
+- `GET /api/torrent/health` — active torrents, up/down speed.
+- `GET /api/torrent/stream?magnet=<base64url>&season=1&episode=5` — streams the
+  video file for the requested episode (or the largest file when no episode is
+  given). Supports `Range` / `HEAD` (HTTP 206).
+
+`magnet` accepts either a raw `magnet:?xt=...` URI or its base64url encoding.
+The backend always sends the encoded form so the query string stays clean.
+
+For batch torrents the bridge indexes file names (`S01E05`, `E05`, `- 05`,
+`[05]`, …) and selects the matching episode. If several files exist and none
+match, it returns 404 instead of silently playing the wrong episode.
+
+## Configuration
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `TORRENT_BRIDGE_INTERNAL_TOKEN` | *(required)* | Shared secret, >= 16 chars |
+| `TORRENT_BRIDGE_PORT` | `8098` | Listen port |
+| `TORRENT_IDLE_TTL_SECONDS` | `1800` | Destroy idle torrents after this |
+| `TORRENT_METADATA_TIMEOUT_MS` | `60000` | Wait for magnet metadata |
+
+## Deployment
+
+```bash
+docker compose -f docker-compose.ec2.yml --profile animetosho up -d --build
+```
+
+Backend configuration:
+
+```env
+TORRENT_BRIDGE_BASE_URL=http://cinevault-aniworld-provider:8098
+TORRENT_BRIDGE_INTERNAL_TOKEN=<same secret>
+```
+
+The bridge shares the AniWorld VPN network namespace; peer traffic never leaks
+the host IP.
+
+## Limitations
+
+- Torrent playback is best-effort: it depends on swarm health and seeders.
+- Startup latency is higher than DDL (metadata + first pieces).
+- Batch torrents are supported by matching file names to the requested episode;
+  when no file matches, the bridge returns 404 rather than guessing.

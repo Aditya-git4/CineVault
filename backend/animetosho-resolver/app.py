@@ -1,0 +1,605 @@
+"""CineVault AnimeTosho DDL resolver sidecar.
+
+AnimeTosho indexes releases and links to free DDL mirrors (GoFile,
+BuzzHeavier, AkiraBox, MultiUp). Those mirrors are not simple file hosts:
+they gate downloads behind a JS challenge, a Cloudflare Turnstile, or an SPA
+that assembles mirror links at runtime. A plain HTTP client cannot turn a
+mirror page into a range-capable video URL, so this sidecar drives a real
+headless Chromium through `patchright` (a Playwright fork with stealth
+patches) and returns the first direct media URL it can observe.
+
+Design notes
+------------
+* Internal-only: every endpoint requires `X-Internal-Token` to match
+  `ANIMETOSHO_RESOLVER_INTERNAL_TOKEN` (>= 16 chars). The container publishes
+  no host port; only `cinevault-backend` reaches it on the private network.
+* Never fabricates URLs: only URLs observed in the page, in a network
+  response, or returned by a host API are ever returned.
+* Fault isolated: a broken browser/host reports a structured error instead of
+  crashing the process. Health reports browser availability.
+* The container is expected to share the AniWorld VPN network namespace
+  (`network_mode: service:cinevault-aniworld-vpn`) because several free hosts
+  rate-limit or block datacenter IP ranges.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import os
+import re
+import secrets
+import socket
+import threading
+import time
+from typing import Any
+from urllib.parse import urlparse
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.responses import JSONResponse, StreamingResponse
+
+try:  # curl_cffi is used for the lightweight API paths + streaming proxy
+    from curl_cffi import requests as cffi_requests
+except Exception:  # noqa: BLE001 - health will report the missing dependency
+    cffi_requests = None  # type: ignore[assignment]
+
+try:
+    from patchright.sync_api import TimeoutError as PlaywrightTimeoutError
+    from patchright.sync_api import sync_playwright
+except Exception:  # noqa: BLE001 - health will report the missing dependency
+    sync_playwright = None  # type: ignore[assignment]
+    PlaywrightTimeoutError = Exception  # type: ignore[assignment]
+
+# --------------------------------------------------------------------------- #
+# Configuration
+# --------------------------------------------------------------------------- #
+
+TOKEN = os.environ.get("ANIMETOSHO_RESOLVER_INTERNAL_TOKEN", "").strip()
+MIN_TOKEN_LEN = 16
+DEV_NO_AUTH = os.environ.get("ANIMETOSHO_RESOLVER_DEV_NO_AUTH", "").lower() in {"1", "true", "yes"}
+
+BROWSER_HEADLESS = os.environ.get("ANIMETOSHO_RESOLVER_HEADLESS", "true").lower() in {"1", "true", "yes"}
+NAV_TIMEOUT_MS = int(os.environ.get("ANIMETOSHO_RESOLVER_NAV_TIMEOUT_MS", "45000"))
+SETTLE_MS = int(os.environ.get("ANIMETOSHO_RESOLVER_SETTLE_MS", "6000"))
+MAX_CONCURRENCY = max(1, int(os.environ.get("ANIMETOSHO_RESOLVER_MAX_CONCURRENCY", "2")))
+CACHE_TTL_SECONDS = int(os.environ.get("ANIMETOSHO_RESOLVER_CACHE_SECONDS", "600"))
+PROXY_URL = os.environ.get("ANIMETOSHO_RESOLVER_PROXY_URL", "").strip()
+
+SUPPORTED_HOSTS = ("gofile", "buzzheavier", "akirabox", "multiup")
+
+VIDEO_EXTENSIONS = (".mp4", ".mkv", ".webm", ".m4v", ".mov", ".avi")
+VIDEO_MIME_MARKERS = ("video/", "application/octet-stream", "application/x-matroska")
+
+app = FastAPI(title="cinevault-animetosho-resolver", version="1.0.0")
+
+_browser_semaphore = threading.BoundedSemaphore(MAX_CONCURRENCY)
+_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+_cache_lock = threading.Lock()
+
+
+# --------------------------------------------------------------------------- #
+# Auth + cache
+# --------------------------------------------------------------------------- #
+
+
+def require_token(
+    x_internal_token: str | None = Header(default=None, alias="X-Internal-Token"),
+) -> None:
+    if DEV_NO_AUTH:
+        return
+    if len(TOKEN) < MIN_TOKEN_LEN:
+        raise HTTPException(
+            503,
+            f"ANIMETOSHO_RESOLVER_INTERNAL_TOKEN must be set and at least {MIN_TOKEN_LEN} characters",
+        )
+    if not x_internal_token or not secrets.compare_digest(x_internal_token, TOKEN):
+        raise HTTPException(401, "invalid internal token")
+
+
+def cache_get(key: str) -> dict[str, Any] | None:
+    if CACHE_TTL_SECONDS <= 0:
+        return None
+    now = time.time()
+    with _cache_lock:
+        hit = _cache.get(key)
+        if hit and hit[0] > now:
+            return hit[1]
+    return None
+
+
+def cache_put(key: str, value: dict[str, Any]) -> None:
+    if CACHE_TTL_SECONDS <= 0:
+        return
+    with _cache_lock:
+        _cache[key] = (time.time() + CACHE_TTL_SECONDS, value)
+
+
+# --------------------------------------------------------------------------- #
+# SSRF guard
+# --------------------------------------------------------------------------- #
+
+
+def validated_target(target: str) -> str:
+    parsed = urlparse(target)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise HTTPException(400, "url must be an absolute http(s) URL")
+    try:
+        infos = socket.getaddrinfo(parsed.hostname, None)
+    except socket.gaierror as exc:
+        raise HTTPException(400, f"unresolvable host: {exc}")
+    for info in infos:
+        try:
+            ip = ipaddress.ip_address(info[4][0])
+        except ValueError:
+            continue
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+            raise HTTPException(400, "private/loopback addresses are blocked")
+    return target
+
+
+# --------------------------------------------------------------------------- #
+# Browser helpers
+# --------------------------------------------------------------------------- #
+
+
+def _looks_like_video(url: str, mime: str = "", disposition: str = "") -> bool:
+    lower = (url or "").split("?")[0].lower()
+    if any(lower.endswith(ext) for ext in VIDEO_EXTENSIONS):
+        return True
+    if any(marker in (mime or "").lower() for marker in VIDEO_MIME_MARKERS):
+        return True
+    if "attachment" in (disposition or "").lower() and any(ext in lower for ext in VIDEO_EXTENSIONS):
+        return True
+    return False
+
+
+def _is_http(url: str) -> bool:
+    return bool(re.match(r"^https?://", url or "", re.IGNORECASE))
+
+
+class BrowserSession:
+    """One Chromium context shared by all host resolvers in a request."""
+
+    def __init__(self, playwright):
+        launch_args = {
+            "headless": BROWSER_HEADLESS,
+            "args": [
+                "--disable-blink-features=AutomationControlled",
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+            ],
+        }
+        if PROXY_URL:
+            launch_args["proxy"] = {"server": PROXY_URL}
+        self.browser = playwright.chromium.launch(**launch_args)
+        self.context = self.browser.new_context(
+            viewport={"width": 1366, "height": 900},
+            user_agent=(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            ),
+            locale="en-US",
+        )
+        self.captured: list[dict[str, Any]] = []
+        # Hosts often open the file in a popup; listen there too.
+        try:
+            self.context.on("page", self._on_new_page)
+        except Exception:  # noqa: BLE001 - popup capture is best-effort
+            pass
+
+    def _on_new_page(self, page) -> None:
+        try:
+            page.on("response", self._on_response)
+            page.on("download", self._on_download)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def close(self) -> None:
+        for target in (self.context, self.browser):
+            try:
+                target.close()
+            except Exception:  # noqa: BLE001 - best-effort cleanup
+                pass
+
+    def _on_response(self, response) -> None:
+        try:
+            headers = response.headers or {}
+            mime = headers.get("content-type", "")
+            disposition = headers.get("content-disposition", "")
+            url = response.url
+            if _is_http(url) and _looks_like_video(url, mime, disposition):
+                size = int(headers.get("content-length", "0") or 0)
+                self.captured.append({
+                    "url": url,
+                    "mimeType": mime.split(";")[0].strip(),
+                    "sizeBytes": size,
+                })
+        except Exception:  # noqa: BLE001 - response metadata is best-effort
+            pass
+
+    def new_page(self):
+        page = self.context.new_page()
+        page.on("response", self._on_response)
+        try:
+            page.on("download", self._on_download)
+        except Exception:  # noqa: BLE001 - downloads are best-effort
+            pass
+        return page
+
+    def _on_download(self, download) -> None:
+        try:
+            url = str(download.url or "")
+            if _is_http(url):
+                self.captured.append({"url": url, "mimeType": "", "sizeBytes": 0})
+        except Exception:  # noqa: BLE001
+            pass
+
+    def settle(self, page, timeout_ms: int | None = None) -> None:
+        try:
+            page.wait_for_load_state("domcontentloaded", timeout=timeout_ms or NAV_TIMEOUT_MS)
+        except PlaywrightTimeoutError:
+            pass
+        # Give client-side challenges and SPA hydration time to complete.
+        page.wait_for_timeout(min(SETTLE_MS, 15000))
+
+    def collect_page_candidates(self, page) -> list[str]:
+        urls: list[str] = []
+        try:
+            anchors = page.eval_on_selector_all(
+                "a[href]",
+                "els => els.map(e => ({href: e.href, text: (e.innerText || '').trim()}))",
+            )
+        except Exception:  # noqa: BLE001
+            anchors = []
+        for anchor in anchors or []:
+            href = str(anchor.get("href") or "")
+            text = str(anchor.get("text") or "").lower()
+            if not _is_http(href):
+                continue
+            if _looks_like_video(href) or any(word in text for word in ("download", "direct", "mirror", "file")):
+                urls.append(href)
+
+        # SPA/JS may fetch the file URL without an anchor; inspect resource timing.
+        try:
+            resources = page.evaluate(
+                "() => performance.getEntriesByType('resource').map(r => r.name)"
+            )
+        except Exception:  # noqa: BLE001
+            resources = []
+        for resource in resources or []:
+            if _is_http(resource) and _looks_like_video(resource):
+                urls.append(resource)
+
+        seen = set()
+        ordered = []
+        for url in urls:
+            if url not in seen:
+                seen.add(url)
+                ordered.append(url)
+        return ordered
+
+    def click_download(self, page) -> None:
+        selectors = [
+            "a:has-text('Download')",
+            "button:has-text('Download')",
+            "a:has-text('download')",
+            "button:has-text('download')",
+            "[data-action='download']",
+            ".download-button",
+        ]
+        for selector in selectors:
+            try:
+                element = page.query_selector(selector)
+                if element:
+                    element.click(timeout=2500)
+                    page.wait_for_timeout(2500)
+                    return
+            except Exception:  # noqa: BLE001 - try the next selector
+                continue
+
+
+# --------------------------------------------------------------------------- #
+# Host resolvers
+# --------------------------------------------------------------------------- #
+
+
+def _first_captured(session: BrowserSession, page) -> dict[str, Any] | None:
+    if session.captured:
+        best = max(session.captured, key=lambda item: item.get("sizeBytes", 0))
+        return {
+            "directUrl": best["url"],
+            "mimeType": best.get("mimeType") or "",
+            "sizeBytes": int(best.get("sizeBytes") or 0),
+            "headers": {},
+        }
+    for url in session.collect_page_candidates(page):
+        return {"directUrl": url, "mimeType": "", "sizeBytes": 0, "headers": {}}
+    return None
+
+
+def _host_key(url: str) -> str:
+    hostname = (urlparse(url).hostname or "").lower()
+    if "gofile." in hostname:
+        return "gofile"
+    if "buzzheavier." in hostname:
+        return "buzzheavier"
+    if "akirabox." in hostname:
+        return "akirabox"
+    if "multiup." in hostname:
+        return "multiup"
+    return ""
+
+
+def _resolve_with_browser(session: BrowserSession, host: str, url: str, depth: int = 0) -> dict[str, Any]:
+    page = session.new_page()
+    try:
+        page.goto(url, wait_until="domcontentloaded", timeout=NAV_TIMEOUT_MS, referer="https://animetosho.org/")
+        session.settle(page)
+
+        if host == "gofile":
+            # The GoFile frontend computes a short-lived `wt` token in JS and
+            # then calls /contents/{id}. Click the download control so the page
+            # actually requests the store URL the listeners capture.
+            session.click_download(page)
+            page.wait_for_timeout(4000)
+            result = _first_captured(session, page)
+            if result:
+                return result
+            # Fallback: read the content id and ask the page itself to fetch it,
+            # reusing the cookies + JS-computed token already present.
+            match = re.search(r"gofile\.io/(?:d|contents)/([A-Za-z0-9_-]+)", url)
+            if match:
+                content_id = match.group(1)
+                try:
+                    data = page.evaluate(
+                        """async (id) => {
+                            const wt = (window.localStorage.getItem('wt')
+                                || window.sessionStorage.getItem('wt')
+                                || '');
+                            const url = 'https://api.gofile.io/contents/' + id
+                                + (wt ? ('?wt=' + encodeURIComponent(wt)) : '');
+                            const resp = await fetch(url, {credentials: 'include'});
+                            return await resp.json();
+                        }""",
+                        content_id,
+                    )
+                    direct = _gofile_pick_direct(data)
+                    if direct:
+                        return direct
+                except Exception:  # noqa: BLE001
+                    pass
+            return {}
+
+        if host == "buzzheavier":
+            # Cloudflare JS challenge: wait until the page leaves the challenge
+            # state, then follow the download button.
+            for _ in range(4):
+                title = (page.title() or "").lower()
+                if "just a moment" not in title and "attention required" not in title:
+                    break
+                page.wait_for_timeout(3000)
+            session.click_download(page)
+            page.wait_for_timeout(4000)
+            return _first_captured(session, page) or {}
+
+        if host == "akirabox":
+            # Turnstile usually needs a real click. Click the download control,
+            # then wait for the signed file URL to appear in a response/anchor.
+            session.click_download(page)
+            page.wait_for_timeout(5000)
+            return _first_captured(session, page) or {}
+
+        if host == "multiup":
+            # MultiUp is an SPA that assembles mirror links at runtime. Prefer a
+            # real media URL; otherwise follow a mirror to a supported host.
+            page.wait_for_timeout(5000)
+            candidates = session.collect_page_candidates(page)
+            for candidate in candidates:
+                if _looks_like_video(candidate):
+                    return {"directUrl": candidate, "mimeType": "", "sizeBytes": 0, "headers": {}}
+            if depth < 2:
+                for candidate in candidates:
+                    mirror_host = _host_key(candidate)
+                    if mirror_host and mirror_host != "multiup":
+                        resolved = _resolve_with_browser(session, mirror_host, candidate, depth + 1)
+                        if resolved.get("directUrl"):
+                            return resolved
+            return {}
+
+        return _first_captured(session, page) or {}
+    finally:
+        try:
+            page.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _gofile_pick_direct(payload: Any) -> dict[str, Any] | None:
+    """Pick the largest direct file from a GoFile /contents response."""
+    if not isinstance(payload, dict):
+        return None
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+    if not isinstance(data, dict):
+        return None
+    children = data.get("children")
+    if not isinstance(children, dict):
+        return None
+    best = None
+    best_size = -1
+    for child in children.values():
+        if not isinstance(child, dict):
+            continue
+        link = str(child.get("link") or "")
+        if not _is_http(link):
+            continue
+        size = int(child.get("size") or 0)
+        if size > best_size:
+            best = {
+                "directUrl": link,
+                "mimeType": str(child.get("mimetype") or ""),
+                "sizeBytes": size,
+                "headers": {},
+            }
+            best_size = size
+    return best
+
+
+# --------------------------------------------------------------------------- #
+# API
+# --------------------------------------------------------------------------- #
+
+
+@app.get("/")
+def root() -> dict[str, Any]:
+    return {
+        "service": "cinevault-animetosho-resolver",
+        "ready": sync_playwright is not None,
+        "hosts": list(SUPPORTED_HOSTS),
+        "docs": "/docs",
+    }
+
+
+@app.get("/api/animetosho/health")
+def health(_: None = Depends(require_token)) -> dict[str, Any]:
+    browser_ready = sync_playwright is not None
+    http_ready = cffi_requests is not None
+    return {
+        "status": "healthy" if browser_ready else "unhealthy",
+        "ready": browser_ready,
+        "browser": browser_ready,
+        "httpClient": http_ready,
+        "headless": BROWSER_HEADLESS,
+        "hosts": list(SUPPORTED_HOSTS),
+        "maxConcurrency": MAX_CONCURRENCY,
+        "error": None if browser_ready else "patchright is not installed",
+    }
+
+
+@app.post("/api/animetosho/resolve")
+def resolve(
+    body: dict[str, Any],
+    _: None = Depends(require_token),
+) -> JSONResponse:
+    # Sync handler: FastAPI runs it in a worker thread, so the blocking
+    # Playwright/browser work never stalls the event loop.
+    host = str(body.get("host") or "").strip().lower()
+    url = str(body.get("url") or "").strip()
+    if host not in SUPPORTED_HOSTS:
+        raise HTTPException(400, f"unsupported host: {host!r}")
+    target = validated_target(url)
+
+    cache_key = f"{host}:{target}"
+    cached = cache_get(cache_key)
+    if cached:
+        return JSONResponse(cached)
+
+    if sync_playwright is None:
+        raise HTTPException(503, "patchright is not installed")
+
+    if not _browser_semaphore.acquire(timeout=30):
+        raise HTTPException(503, "resolver is busy; try again shortly")
+    try:
+        with sync_playwright() as playwright:
+            session = BrowserSession(playwright)
+            try:
+                result = _resolve_with_browser(session, host, target)
+            finally:
+                session.close()
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001 - never crash the process
+        raise HTTPException(502, f"resolve failed: {type(exc).__name__}: {exc}")
+    finally:
+        _browser_semaphore.release()
+
+    if not result or not result.get("directUrl"):
+        raise HTTPException(502, f"{host} did not expose a direct media URL")
+
+    payload = {
+        "host": host,
+        "directUrl": result["directUrl"],
+        "mimeType": result.get("mimeType") or "",
+        "sizeBytes": int(result.get("sizeBytes") or 0),
+        # A plausible referer helps CDN edges that reject bare requests. The
+        # backend relay forwards this to the resolver's streaming proxy.
+        "headers": result.get("headers") or {"Referer": "https://animetosho.org/"},
+        "mirror": bool(result.get("mirror")),
+        "resolvedAt": int(time.time()),
+    }
+    if not payload["mirror"]:
+        cache_put(cache_key, payload)
+    return JSONResponse(payload)
+
+
+# --------------------------------------------------------------------------- #
+# Streaming proxy (used by the backend relay for hosts that bind the egress IP)
+# --------------------------------------------------------------------------- #
+
+_FETCH_FORWARD_HEADERS = (
+    "content-type",
+    "content-length",
+    "content-range",
+    "accept-ranges",
+    "cache-control",
+    "etag",
+    "last-modified",
+)
+
+
+@app.get("/api/animetosho/fetch")
+def fetch(
+    request: Request,
+    url: str = Query(""),
+    referer: str = Query(""),
+    cookie: str = Query(""),
+    _: None = Depends(require_token),
+) -> StreamingResponse:
+    if cffi_requests is None:
+        raise HTTPException(503, "curl_cffi is not installed")
+    target = validated_target(url.strip())
+
+    headers = {"Accept": "*/*"}
+    if request.headers.get("range"):
+        headers["Range"] = request.headers["range"]
+    if referer:
+        headers["Referer"] = referer
+    if cookie:
+        headers["Cookie"] = cookie
+
+    try:
+        upstream = cffi_requests.get(
+            target,
+            headers=headers,
+            stream=True,
+            timeout=60,
+            impersonate="chrome",
+            allow_redirects=True,
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(502, f"upstream fetch failed: {type(exc).__name__}: {exc}")
+
+    if upstream.status_code in (401, 403):
+        try:
+            upstream.close()
+        except Exception:  # noqa: BLE001
+            pass
+        raise HTTPException(502, f"upstream rejected the request with HTTP {upstream.status_code}")
+
+    response_headers = {}
+    for name in _FETCH_FORWARD_HEADERS:
+        value = upstream.headers.get(name)
+        if value:
+            response_headers[name] = value
+    response_headers["X-Upstream-Url"] = str(getattr(upstream, "url", "") or target)
+
+    def iterator():
+        try:
+            for chunk in upstream.iter_content(65536):
+                if chunk:
+                    yield chunk
+        finally:
+            try:
+                upstream.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    return StreamingResponse(iterator(), status_code=upstream.status_code, headers=response_headers)

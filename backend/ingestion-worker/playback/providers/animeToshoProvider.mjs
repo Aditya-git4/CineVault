@@ -1,0 +1,561 @@
+/**
+ * AnimeTosho playback provider adapter (`animetosho`).
+ *
+ * AnimeTosho is a release *index*, not a streaming site. It exposes, per
+ * release: torrent/magnet/NZB plus free DDL mirrors (AkiraBox, BuzzHeavier,
+ * GoFile, MultiUp). This adapter:
+ *
+ *   1. Discovers releases through the RSS feed (no HTML scraping, no JSON API).
+ *   2. Ranks them by title/season/episode and, critically, by DUB vs SUB.
+ *   3. Asks the `animetosho-resolver` sidecar (headless browser) to turn a DDL
+ *      mirror page into a direct, range-capable HTTP URL for ExoPlayer.
+ *   4. Falls back to a magnet through the optional `torrent-bridge` sidecar
+ *      when no DDL mirror resolves.
+ *
+ * Design constraints mirror the other adapters:
+ * - Never fabricates streams: only URLs returned by a real host extraction.
+ * - Fault isolated: every failure becomes a provider status, never a throw.
+ * - Optional: disabled unless explicitly enabled and configured.
+ */
+
+import crypto from 'node:crypto';
+
+import { PLAYBACK_STATUS, fetchWithTimeout, normalizeSource } from '../types.mjs';
+import { fetchSearchFeed, DEFAULT_FEED_BASE_URL } from '../animetosho/rssClient.mjs';
+import { parseReleaseTitle, rankReleases } from '../animetosho/releaseMatcher.mjs';
+
+export const MIN_INTERNAL_TOKEN_LEN = 16;
+
+const DDL_PREFERENCE = ['gofile', 'buzzheavier', 'akirabox', 'multiup'];
+
+function hashKey(value = '') {
+  return crypto.createHash('sha1').update(String(value)).digest('hex').slice(0, 24);
+}
+
+function encodeMagnet(magnet = '') {
+  return Buffer.from(String(magnet), 'utf8').toString('base64url');
+}
+
+function encodeQuery(query = {}) {
+  return Buffer.from(JSON.stringify(query), 'utf8').toString('base64url');
+}
+
+function decodeQuery(value = '') {
+  try {
+    const parsed = JSON.parse(Buffer.from(String(value), 'base64url').toString('utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function dedupeStrings(values = []) {
+  const seen = new Set();
+  const out = [];
+  for (const value of values) {
+    const clean = String(value || '').trim();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+  }
+  return out;
+}
+
+export class AnimeToshoProvider {
+  constructor({
+    feedBaseUrl = DEFAULT_FEED_BASE_URL,
+    resolverBaseUrl = '',
+    resolverToken = '',
+    torrentBridgeBaseUrl = '',
+    torrentBridgeToken = '',
+    enabled = false,
+    timeoutMs = 20000,
+    feedTimeoutMs = 12000,
+    maxCandidates = 3,
+    fetchImpl = fetch
+  } = {}) {
+    this.id = 'animetosho';
+    this.displayName = 'AnimeTosho';
+    this.providerCode = 'ANIMETOSHO';
+    this.isOptional = true;
+    // AnimeTosho is an anime release index. Restricting it to ANIME keeps
+    // movie/series availability checks from paying its RSS + browser latency.
+    this.supportedMediaTypes = ['ANIME'];
+    this.supportedAudio = ['sub', 'dub'];
+
+    this.feedBaseUrl = String(feedBaseUrl || DEFAULT_FEED_BASE_URL).trim().replace(/\/+$/, '');
+    this.resolverBaseUrl = String(resolverBaseUrl || '').trim().replace(/\/+$/, '');
+    this.resolverToken = String(resolverToken || '').trim();
+    this.torrentBridgeBaseUrl = String(torrentBridgeBaseUrl || '').trim().replace(/\/+$/, '');
+    this.torrentBridgeToken = String(torrentBridgeToken || '').trim();
+
+    this.requestedEnabled = Boolean(enabled);
+    this.hasResolverToken = this.resolverToken.length >= MIN_INTERNAL_TOKEN_LEN;
+    this.hasTorrentToken = this.torrentBridgeToken.length >= MIN_INTERNAL_TOKEN_LEN;
+    this.enabled = this.requestedEnabled
+      && this.feedBaseUrl.length > 0
+      && this.resolverBaseUrl.length > 0
+      && this.hasResolverToken;
+
+    this.timeoutMs = Math.max(5000, Number(timeoutMs) || 20000);
+    this.feedTimeoutMs = Math.max(2000, Number(feedTimeoutMs) || 12000);
+    this.maxCandidates = Math.max(1, Math.min(6, Number(maxCandidates) || 3));
+    this.fetchImpl = fetchImpl;
+
+    // matchMedia -> resolveSources hand-off. The engine passes only a stable
+    // externalId between calls, so keep the (non-persistable) query in memory.
+    this.queries = new Map();
+    this.queryTtlMs = 10 * 60 * 1000;
+    this.maxQueries = 500;
+
+    // RSS results are shared by every episode of a series; caching them keeps
+    // episode switching fast without caching short-lived stream URLs.
+    this.feedCache = new Map();
+    this.feedCacheTtlMs = 5 * 60 * 1000;
+    this.maxFeedCacheEntries = 200;
+  }
+
+  get isConfigured() {
+    return this.feedBaseUrl.length > 0
+      && this.resolverBaseUrl.length > 0
+      && this.hasResolverToken;
+  }
+
+  get torrentEnabled() {
+    return this.torrentBridgeBaseUrl.length > 0 && this.hasTorrentToken;
+  }
+
+  headers() {
+    return {
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+      'X-Internal-Token': this.resolverToken
+    };
+  }
+
+  rememberQuery(query) {
+    const key = hashKey(`${query.title}|${query.originalTitle}|${query.releaseYear}|${query.mediaType}`);
+    this.queries.set(key, { ...query, savedAt: Date.now() });
+    if (this.queries.size > this.maxQueries) {
+      const oldest = [...this.queries.entries()].sort((a, b) => a[1].savedAt - b[1].savedAt)[0];
+      if (oldest) this.queries.delete(oldest[0]);
+    }
+    return key;
+  }
+
+  getQuery(key) {
+    const entry = this.queries.get(key);
+    if (!entry) return null;
+    if (Date.now() - entry.savedAt > this.queryTtlMs) {
+      this.queries.delete(key);
+      return null;
+    }
+    return entry;
+  }
+
+  async getJson(url, timeoutMs = this.timeoutMs) {
+    const resp = await fetchWithTimeout(this.fetchImpl, url, {
+      method: 'GET',
+      headers: { Accept: 'application/json' }
+    }, timeoutMs);
+    const text = await resp.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch { data = null; }
+    return { status: resp.status, ok: resp.ok, data, text };
+  }
+
+  async checkHealth() {
+    if (!this.requestedEnabled) {
+      return {
+        healthy: false,
+        configured: this.isConfigured,
+        enabled: false,
+        message: 'Disabled via ANIMETOSHO_PROVIDER_ENABLED=false'
+      };
+    }
+    if (!this.resolverBaseUrl) {
+      return {
+        healthy: false,
+        configured: false,
+        enabled: false,
+        message: 'ANIMETOSHO_RESOLVER_BASE_URL is required (e.g. http://cinevault-animetosho-resolver:8097)'
+      };
+    }
+    if (!this.hasResolverToken) {
+      return {
+        healthy: false,
+        configured: false,
+        enabled: false,
+        authRequired: true,
+        message: `ANIMETOSHO_RESOLVER_INTERNAL_TOKEN must be at least ${MIN_INTERNAL_TOKEN_LEN} characters`
+      };
+    }
+
+    const started = Date.now();
+    try {
+      const resp = await this.getJson(`${this.resolverBaseUrl}/api/animetosho/health`, 8000);
+      const latencyMs = Date.now() - started;
+      if (resp.status === 401 || resp.status === 403) {
+        return {
+          healthy: false,
+          configured: true,
+          enabled: true,
+          latencyMs,
+          authRequired: true,
+          message: 'AnimeTosho resolver rejected the internal token'
+        };
+      }
+      const healthy = Boolean(resp.ok && resp.data?.status === 'healthy');
+      return {
+        healthy,
+        serviceReachable: resp.ok,
+        configured: true,
+        enabled: true,
+        latencyMs,
+        endpoint: '/api/animetosho/health',
+        browser: Boolean(resp.data?.browser),
+        torrentFallback: this.torrentEnabled,
+        message: healthy
+          ? 'AnimeTosho resolver healthy'
+          : (resp.data?.error || `AnimeTosho resolver returned HTTP ${resp.status}`)
+      };
+    } catch (err) {
+      return {
+        healthy: false,
+        configured: true,
+        enabled: true,
+        latencyMs: Date.now() - started,
+        message: err?.name === 'AbortError'
+          ? 'AnimeTosho resolver health check timed out'
+          : (err?.message || 'AnimeTosho resolver unreachable')
+      };
+    }
+  }
+
+  async matchMedia(target = {}, _knownIds = {}) {
+    if (!this.enabled) return null;
+    const title = String(target.title || '').trim();
+    const originalTitle = String(target.originalTitle || '').trim();
+    if (!title && !originalTitle) return null;
+
+    const query = {
+      title: title || originalTitle,
+      originalTitle,
+      releaseYear: String(target.releaseYear || '').trim(),
+      mediaType: String(target.mediaType || 'ANIME').toUpperCase(),
+      alternateTitles: Array.isArray(target.alternateTitles) ? target.alternateTitles.slice(0, 8) : []
+    };
+    this.rememberQuery(query);
+
+    return {
+      externalId: `animetosho:${encodeQuery(query)}`,
+      title: title || originalTitle,
+      releaseYear: String(target.releaseYear || '').trim(),
+      mediaType: String(target.mediaType || 'ANIME').toUpperCase(),
+      reason: 'SEARCH_QUERY'
+    };
+  }
+
+  async fetchCandidates(query) {
+    const titles = dedupeStrings([
+      query.title,
+      query.originalTitle,
+      ...(query.alternateTitles || [])
+    ]).slice(0, 4);
+
+    const collected = [];
+    const seen = new Set();
+    for (const title of titles) {
+      const cacheKey = title.toLowerCase();
+      const cached = this.feedCache.get(cacheKey);
+      let items = [];
+      if (cached && Date.now() - cached.savedAt < this.feedCacheTtlMs) {
+        items = cached.items;
+      } else {
+        try {
+          items = await fetchSearchFeed({
+            query: title,
+            feedBaseUrl: this.feedBaseUrl,
+            timeoutMs: this.feedTimeoutMs,
+            fetchImpl: this.fetchImpl
+          });
+          this.feedCache.set(cacheKey, { items, savedAt: Date.now() });
+          if (this.feedCache.size > this.maxFeedCacheEntries) {
+            const oldest = [...this.feedCache.entries()].sort((a, b) => a[1].savedAt - b[1].savedAt)[0];
+            if (oldest) this.feedCache.delete(oldest[0]);
+          }
+        } catch {
+          items = [];
+        }
+      }
+      for (const item of items) {
+        const dedupeKey = item.guid || item.link || item.title;
+        if (seen.has(dedupeKey)) continue;
+        seen.add(dedupeKey);
+        collected.push({ ...item, parsed: parseReleaseTitle(item.title) });
+      }
+      // The primary title is usually enough; only fan out to alternates when
+      // the feed returned nothing useful.
+      if (collected.length >= 12) break;
+    }
+    return collected;
+  }
+
+  async resolveHost(host, url) {
+    const started = Date.now();
+    try {
+      const resp = await fetchWithTimeout(this.fetchImpl, `${this.resolverBaseUrl}/api/animetosho/resolve`, {
+        method: 'POST',
+        headers: this.headers(),
+        body: JSON.stringify({ host, url })
+      }, this.timeoutMs);
+      const text = await resp.text();
+      let data = null;
+      try { data = text ? JSON.parse(text) : null; } catch { data = null; }
+      if (!resp.ok || !data?.directUrl || data?.mirror) {
+        return { ok: false, host, message: data?.error || `resolver HTTP ${resp.status}`, latencyMs: Date.now() - started };
+      }
+      return {
+        ok: true,
+        host,
+        directUrl: String(data.directUrl),
+        headers: data.headers && typeof data.headers === 'object' ? data.headers : {},
+        mimeType: String(data.mimeType || ''),
+        sizeBytes: Number(data.sizeBytes || 0) || 0,
+        latencyMs: Date.now() - started
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        host,
+        message: err?.name === 'AbortError' ? 'resolver timed out' : (err?.message || 'resolver failed'),
+        latencyMs: Date.now() - started
+      };
+    }
+  }
+
+  async resolveReleaseDdl(release) {
+    const hosts = DDL_PREFERENCE.filter((host) => release.ddl?.[host]);
+    if (hosts.length === 0) return null;
+    if (hosts.length === 1) return this.resolveHost(hosts[0], release.ddl[hosts[0]].url);
+
+    // Race mirrors: the sidecar serialises browser work, so waiting for every
+    // host sequentially would blow the backend request budget. The first
+    // successful resolution wins; the others are ignored when they finish.
+    return new Promise((resolve) => {
+      let pending = hosts.length;
+      let settled = false;
+      for (const host of hosts) {
+        this.resolveHost(host, release.ddl[host].url)
+          .then((result) => {
+            if (result.ok && !settled) {
+              settled = true;
+              resolve(result);
+              return;
+            }
+            pending -= 1;
+            if (pending === 0 && !settled) resolve(null);
+          })
+          .catch(() => {
+            pending -= 1;
+            if (pending === 0 && !settled) resolve(null);
+          });
+      }
+    });
+  }
+
+  buildTorrentSource(release, { season = 0, episode = 0 } = {}) {
+    if (!this.torrentEnabled) return null;
+    const magnet = release.magnet || '';
+    if (!magnet) return null;
+    const encoded = encodeMagnet(magnet);
+    const params = new URLSearchParams({ magnet: encoded });
+    if (Number(episode) > 0) params.set('episode', String(Number(episode)));
+    if (Number(season) > 0) params.set('season', String(Number(season)));
+    const uri = `${this.torrentBridgeBaseUrl}/api/torrent/stream?${params.toString()}`;
+    return normalizeSource({
+      provider: this.displayName,
+      sourceProviderId: 'animetosho:torrent',
+      uri,
+      quality: release.parsed?.quality || 'Auto',
+      audioLanguage: release.parsed?.audioLabel || 'Original',
+      audioKind: release.parsed?.audioKind || 'original',
+      codec: release.parsed?.codec || '',
+      sizeLabel: release.sizeLabel || '',
+      headers: { 'X-Internal-Token': this.torrentBridgeToken },
+      streamId: `animetosho:torrent:${hashKey(magnet)}`
+    });
+  }
+
+  async resolveSources({ externalId = '', season = 1, episode = 1, audioPreference = 'sub' } = {}) {
+    if (!this.enabled) {
+      return {
+        status: PLAYBACK_STATUS.PROVIDER_UNAVAILABLE,
+        sources: [],
+        subtitles: [],
+        languages: [],
+        activeLanguageId: '',
+        message: 'AnimeTosho provider is disabled.'
+      };
+    }
+
+    const key = String(externalId).startsWith('animetosho:')
+      ? String(externalId).slice('animetosho:'.length)
+      : '';
+    // The query travels inside externalId so playback survives a backend
+    // restart; the in-memory map remains a fallback for legacy IDs.
+    const query = decodeQuery(key) || (key ? this.getQuery(key) : null);
+    if (!query) {
+      return {
+        status: PLAYBACK_STATUS.NO_PROVIDER_MATCH,
+        sources: [],
+        subtitles: [],
+        languages: [],
+        activeLanguageId: '',
+        message: 'AnimeTosho query context expired; re-run the availability check.'
+      };
+    }
+
+    let candidates = [];
+    try {
+      candidates = await this.fetchCandidates(query);
+    } catch (err) {
+      return {
+        status: PLAYBACK_STATUS.PROVIDER_UNAVAILABLE,
+        sources: [],
+        subtitles: [],
+        languages: [],
+        activeLanguageId: '',
+        message: err?.message || 'AnimeTosho feed request failed.'
+      };
+    }
+
+    const request = {
+      title: query.title,
+      titles: dedupeStrings([
+        query.title,
+        query.originalTitle,
+        ...(query.alternateTitles || [])
+      ]),
+      season: Number(season) || 0,
+      episode: Number(episode) || 0,
+      audioPreference
+    };
+    // Rank broadly for language discovery, but only resolve the best few.
+    const languageRanked = rankReleases(candidates, request, { limit: 50 });
+    // Scan more than we resolve: the best-scored releases are often batches
+    // without a DDL mirror, while a slightly lower single episode has one.
+    const ranked = rankReleases(candidates, request, { limit: Math.max(this.maxCandidates * 4, 10) });
+
+    if (ranked.length === 0) {
+      return {
+        status: PLAYBACK_STATUS.NO_STREAM_FOUND,
+        sources: [],
+        subtitles: [],
+        languages: [],
+        activeLanguageId: '',
+        message: 'No AnimeTosho release matched this title/episode.'
+      };
+    }
+
+    // Advertise the languages that actually exist in the candidate set.
+    const hasDub = languageRanked.some((r) => r.parsed.audioKind === 'dub' || r.parsed.audioKind === 'multi');
+    const hasSub = languageRanked.some((r) => r.parsed.audioKind === 'sub' || r.parsed.audioKind === 'multi');
+    const languages = [];
+    if (hasDub) languages.push({ id: 'dub', label: 'English Dub', languageCode: 'en', isDub: true });
+    if (hasSub) languages.push({ id: 'sub', label: 'Japanese (Sub)', languageCode: 'ja', isDub: false });
+    const requested = String(audioPreference || 'sub').toLowerCase() === 'dub' ? 'dub' : 'sub';
+    let activeLanguageId = languages.find((l) => l.id === requested)?.id || languages[0]?.id || '';
+
+    const sources = [];
+    const attempts = [];
+    const resolveStartedAt = Date.now();
+    const resolveBudgetMs = Math.max(15000, Math.min(this.timeoutMs, 40000));
+    for (const candidate of ranked) {
+      if (sources.length >= this.maxCandidates) break;
+      if (Date.now() - resolveStartedAt > resolveBudgetMs) break;
+      const release = candidate.release;
+      if (!release.ddlHosts || release.ddlHosts.length === 0) continue;
+      // A batch DDL link usually points at a multi-file folder. Picking "the
+      // largest file" there can serve the wrong episode, so batches are only
+      // used through the torrent bridge, which matches the episode by filename.
+      if (release.parsed?.isBatch) continue;
+      const resolved = await this.resolveReleaseDdl(release);
+      if (!resolved) {
+        attempts.push(`${release.parsed?.quality || '?'}:${(release.ddlHosts || []).join('/')}`);
+        continue;
+      }
+      const source = normalizeSource({
+        provider: this.displayName,
+        sourceProviderId: `animetosho:${resolved.host}`,
+        uri: resolved.directUrl,
+        quality: release.parsed?.quality || 'Auto',
+        audioLanguage: release.parsed?.audioLabel || 'Original',
+        audioKind: release.parsed?.audioKind || 'original',
+        codec: release.parsed?.codec || '',
+        sizeLabel: release.sizeLabel || '',
+        headers: resolved.headers || {},
+        streamId: `animetosho:${resolved.host}:${hashKey(resolved.directUrl)}`
+      });
+      if (source && source.supported && !source.isDrmProtected) {
+        sources.push(source);
+      }
+    }
+
+    if (sources.length > 0) {
+      // The advertised language must reflect what actually resolved, so the UI
+      // never claims "English Dub" while only a sub stream is playable.
+      const resolvedKinds = new Set(sources.map((s) => s.audioKind));
+      if (!resolvedKinds.has(requested) && !resolvedKinds.has('multi')) {
+        const firstKind = sources[0]?.audioKind;
+        if (firstKind === 'dub' || firstKind === 'sub') activeLanguageId = firstKind;
+        else if (languages.length > 0) activeLanguageId = languages[0].id;
+      }
+      return {
+        status: PLAYBACK_STATUS.AVAILABLE,
+        sources,
+        subtitles: [],
+        languages,
+        activeLanguageId,
+        message: `AnimeTosho via ${sources[0].sourceProviderId.replace('animetosho:', '')}`
+      };
+    }
+
+    // Torrent fallback: only when no DDL mirror resolved.
+    if (this.torrentEnabled) {
+      for (const candidate of ranked) {
+        // The bridge indexes the torrent's file names and selects the file for
+        // this episode, so batch releases are safe to use as a fallback.
+        const torrentSource = this.buildTorrentSource(candidate.release, {
+          season: Number(season) || 0,
+          episode: Number(episode) || 0
+        });
+        if (torrentSource && torrentSource.supported) {
+          sources.push(torrentSource);
+          break;
+        }
+      }
+      if (sources.length > 0) {
+        return {
+          status: PLAYBACK_STATUS.AVAILABLE,
+          sources,
+          subtitles: [],
+          languages,
+          activeLanguageId,
+          message: 'AnimeTosho via torrent fallback'
+        };
+      }
+    }
+
+    return {
+      status: PLAYBACK_STATUS.NO_STREAM_FOUND,
+      sources: [],
+      subtitles: [],
+      languages,
+      activeLanguageId,
+      message: ranked[0]?.release?.ddlHosts?.length
+        ? `AnimeTosho found DDL mirrors but none resolved (${attempts.slice(0, 2).join(', ') || 'timeout'}).`
+        : 'AnimeTosho found releases but no DDL mirror or torrent fallback is available.'
+    };
+  }
+}

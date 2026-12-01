@@ -262,6 +262,7 @@ class PlaybackRepository(
         originalTitle: String = "",
         releaseYear: String = "",
         externalIds: ExternalIdSet = ExternalIdSet(),
+        alternateTitles: List<String> = emptyList(),
         configOverride: ServerConfig? = null
     ): MovieBoxPlaybackProvider.StreamResolutionOutcome {
         val config = configOverride ?: serverConfigRepository?.configFlow?.first() ?: ServerConfig()
@@ -291,7 +292,7 @@ class PlaybackRepository(
                     originalTitle = originalTitle,
                     releaseYear = releaseYear,
                     externalIds = externalIds,
-                    alternateTitles = item.alternateTitles,
+                    alternateTitles = alternateTitles,
                     firebaseIdToken = idToken
                 )
                 // If an authenticated user's cached Firebase ID token was rejected (e.g. expired),
@@ -314,7 +315,7 @@ class PlaybackRepository(
                             originalTitle = originalTitle,
                             releaseYear = releaseYear,
                             externalIds = externalIds,
-                            alternateTitles = item.alternateTitles,
+                            alternateTitles = alternateTitles,
                             firebaseIdToken = refreshedToken
                         )
                     }

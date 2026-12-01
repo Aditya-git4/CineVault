@@ -192,3 +192,99 @@ test('backend wraps AniWorld sources and serves rewritten HLS through the relay'
     sidecar.server.close();
   }
 });
+
+test('relay routes AnimeTosho DDL through the resolver and torrents through the bridge', async () => {
+  const resolverCalls = [];
+  const bridgeCalls = [];
+
+  const resolver = await startServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (url.pathname !== '/api/animetosho/fetch') return json(res, 404, { detail: 'not found' });
+    resolverCalls.push({
+      token: req.headers['x-internal-token'] || '',
+      target: url.searchParams.get('url') || '',
+      referer: url.searchParams.get('referer') || ''
+    });
+    res.writeHead(200, { 'Content-Type': 'video/mp4' });
+    res.end('DDL-BYTES');
+  });
+
+  const bridge = await startServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (url.pathname !== '/api/torrent/stream') return json(res, 404, { detail: 'not found' });
+    bridgeCalls.push({
+      token: req.headers['x-internal-token'] || '',
+      magnet: url.searchParams.get('magnet') || ''
+    });
+    res.writeHead(200, { 'Content-Type': 'video/mp4' });
+    res.end('TORRENT-BYTES');
+  });
+
+  const relay = new PlaybackRelay({
+    secret: SECRET,
+    resolverBaseUrl: resolver.url,
+    resolverToken: SECRET,
+    torrentBaseUrl: bridge.url,
+    torrentToken: SECRET
+  });
+
+  const proxy = await startServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const target = relay.verify(
+      url.searchParams.get('u') || '',
+      url.searchParams.get('e') || '',
+      url.searchParams.get('s') || ''
+    );
+    if (!target) return json(res, 403, { error: 'bad signature' });
+    return relay.proxy(req, res, target);
+  });
+
+  try {
+    const ddlUri = 'https://store1.gofile.io/download/abc/episode.mp4';
+    const torrentUri = `${bridge.url}/api/torrent/stream?magnet=abc123`;
+    const wrapped = relay.wrapOutcome({
+      sources: [
+        normalizeSource({
+          uri: ddlUri,
+          provider: 'AnimeTosho',
+          sourceProviderId: 'animetosho:gofile',
+          headers: { Referer: 'https://animetosho.org/' }
+        }),
+        normalizeSource({
+          uri: torrentUri,
+          provider: 'AnimeTosho',
+          sourceProviderId: 'animetosho:torrent'
+        })
+      ]
+    }, proxy.url);
+
+    assert.equal(wrapped.sources.length, 2);
+    assert.equal(wrapped.sources[0].relayed, true);
+    assert.equal(wrapped.sources[1].relayed, true);
+    assert.deepEqual(wrapped.sources[0].headers, { Referer: 'https://animetosho.org/' });
+    assert.deepEqual(wrapped.sources[1].headers, {});
+
+    const ddlRes = await fetch(wrapped.sources[0].uri, {
+      headers: { Referer: 'https://animetosho.org/' }
+    });
+    assert.equal(ddlRes.status, 200);
+    assert.equal(await ddlRes.text(), 'DDL-BYTES');
+    assert.equal(resolverCalls.length, 1);
+    assert.equal(resolverCalls[0].token, SECRET);
+    assert.equal(resolverCalls[0].target, ddlUri);
+    assert.equal(resolverCalls[0].referer, 'https://animetosho.org/');
+
+    const torrentRes = await fetch(wrapped.sources[1].uri, {
+      headers: { Range: 'bytes=0-10' }
+    });
+    assert.equal(torrentRes.status, 200);
+    assert.equal(await torrentRes.text(), 'TORRENT-BYTES');
+    assert.equal(bridgeCalls.length, 1);
+    assert.equal(bridgeCalls[0].token, SECRET);
+    assert.equal(bridgeCalls[0].magnet, 'abc123');
+  } finally {
+    proxy.server.close();
+    resolver.server.close();
+    bridge.server.close();
+  }
+});

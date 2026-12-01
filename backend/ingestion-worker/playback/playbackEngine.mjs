@@ -11,6 +11,44 @@
 import { PLAYBACK_STATUS } from './types.mjs';
 import { isUnreleased } from './mediaIdMatcher.mjs';
 
+/**
+ * When the user wants a dub, consult dub-capable providers first so their
+ * sources are merged (and therefore ranked) ahead of sub-only providers.
+ * Array.prototype.sort is stable in Node, so provider order is otherwise kept.
+ */
+function orderProvidersForAudio(providers, audioPreference) {
+  if (String(audioPreference || '').toLowerCase() !== 'dub') return providers;
+  return [...providers].sort((a, b) => {
+    const aDub = Array.isArray(a.supportedAudio) && a.supportedAudio.includes('dub') ? 1 : 0;
+    const bDub = Array.isArray(b.supportedAudio) && b.supportedAudio.includes('dub') ? 1 : 0;
+    return bDub - aDub;
+  });
+}
+
+/**
+ * Stable-rank merged sources so the requested audio kind comes first.
+ * `multi` (dual-audio) satisfies either preference; `original` is a fallback.
+ */
+export function rankSourcesByAudio(sources = [], audioPreference = 'sub') {
+  const want = String(audioPreference || '').toLowerCase() === 'dub' ? 'dub' : 'sub';
+  const rank = (source) => {
+    const kind = String(source?.audioKind || '').toLowerCase();
+    if (kind === want) return 0;
+    if (kind === 'multi') return 1;
+    if (kind === 'original') return 2;
+    return 3;
+  };
+  return [...sources].sort((a, b) => rank(a) - rank(b));
+}
+
+function audioPreferenceSatisfied(sources = [], audioPreference = 'sub') {
+  const want = String(audioPreference || '').toLowerCase() === 'dub' ? 'dub' : 'sub';
+  return sources.some((source) => {
+    const kind = String(source?.audioKind || '').toLowerCase();
+    return kind === want || kind === 'multi';
+  });
+}
+
 export class PlaybackEngine {
   constructor({
     providers = [],
@@ -78,6 +116,7 @@ export class PlaybackEngine {
     releaseDate = '',
     status = '',
     mediaType = 'MOVIE',
+    audioPreference = 'sub',
     hints = {}
   }) {
     const normType = String(mediaType || 'MOVIE').toUpperCase();
@@ -99,7 +138,7 @@ export class PlaybackEngine {
       };
     }
 
-    const activeProviders = this.getEnabledProvidersForType(normType);
+    const activeProviders = orderProvidersForAudio(this.getEnabledProvidersForType(normType), audioPreference);
     if (activeProviders.length === 0) {
       return {
         mediaId,
@@ -176,6 +215,7 @@ export class PlaybackEngine {
           externalId: match.externalId,
           season: probeSeason,
           episode: probeEpisode,
+          audioPreference,
           excludeMovieBox: provider.providerCode === 'TUI' && primaryMovieBoxSucceeded
         });
 
@@ -199,7 +239,9 @@ export class PlaybackEngine {
           status: resolved.status,
           externalId: match.reason === 'TUI_COORDINATOR_QUERY' ? null : match.externalId,
           sourceCount: addedCount,
-          message: resolved.message || null
+          message: resolved.message || null,
+          languages: resolved.languages || [],
+          activeLanguageId: resolved.activeLanguageId || ''
         });
 
         if (addedCount > 0) {
@@ -221,9 +263,16 @@ export class PlaybackEngine {
     }
 
     if (aggregatedSources.length > 0) {
-      const qualities = Array.from(new Set(aggregatedSources.map((s) => s.quality)));
-      const audioLanguages = Array.from(new Set(aggregatedSources.map((s) => s.audioLanguage).filter(Boolean)));
+      const rankedSources = rankSourcesByAudio(aggregatedSources, audioPreference);
+      const requestedAudio = String(audioPreference || '').toLowerCase() === 'dub' ? 'dub' : 'sub';
+      const qualities = Array.from(new Set(rankedSources.map((s) => s.quality)));
+      const audioLanguages = Array.from(new Set(rankedSources.map((s) => s.audioLanguage).filter(Boolean)));
       const subtitleLanguages = Array.from(new Set(aggregatedSubtitles.map((s) => s.label).filter(Boolean)));
+      // Collect languages from all providers that returned them
+      const allLanguages = providerStatuses
+        .flatMap(ps => ps.languages || [])
+        .filter((l, i, arr) => arr.findIndex(x => x.id === l.id) === i);
+      const activeLanguageId = providerStatuses.find(ps => ps.languages?.length > 0)?.activeLanguageId || '';
       return {
         mediaId,
         canonicalMediaId: mediaId,
@@ -235,8 +284,12 @@ export class PlaybackEngine {
         availableQualities: qualities,
         audioLanguages,
         subtitleLanguages,
-        sources: aggregatedSources,
-        streams: aggregatedSources, // compatibility alias
+        languages: allLanguages,
+        activeLanguageId,
+        requestedAudio,
+        requestedAudioAvailable: audioPreferenceSatisfied(rankedSources, audioPreference),
+        sources: rankedSources,
+        streams: rankedSources, // compatibility alias
         subtitles: aggregatedSubtitles,
         providerStatuses,
         message: `Ready to watch via ${winningProvider}`
@@ -275,7 +328,7 @@ export class PlaybackEngine {
     hints = {}
   }) {
     const normType = String(mediaType || 'MOVIE').toUpperCase();
-    const activeProviders = this.getEnabledProvidersForType(normType);
+    const activeProviders = orderProvidersForAudio(this.getEnabledProvidersForType(normType), audioPreference);
     if (activeProviders.length === 0) {
       return {
         mediaId,
@@ -329,7 +382,9 @@ export class PlaybackEngine {
           name: provider.displayName,
           status: resolved.status,
           sourceCount: addedCount,
-          message: resolved.message || null
+          message: resolved.message || null,
+          languages: resolved.languages || [],
+          activeLanguageId: resolved.activeLanguageId || ''
         });
         if (addedCount > 0) {
           if (!primaryProvider) primaryProvider = allSources[0]?.provider || provider.displayName;
@@ -348,15 +403,26 @@ export class PlaybackEngine {
     }
 
     if (allSources.length > 0) {
+      const rankedSources = rankSourcesByAudio(allSources, audioPreference);
+      const requestedAudio = String(audioPreference || '').toLowerCase() === 'dub' ? 'dub' : 'sub';
+      // Collect languages from all providers that returned them
+      const allLanguages = providerStatuses
+        .flatMap(ps => ps.languages || [])
+        .filter((l, i, arr) => arr.findIndex(x => x.id === l.id) === i);
+      const activeLanguageId = providerStatuses.find(ps => ps.languages?.length > 0)?.activeLanguageId || '';
       return {
         mediaId,
         status: PLAYBACK_STATUS.AVAILABLE,
         state: PLAYBACK_STATUS.AVAILABLE,
         provider: primaryProvider,
         movieboxSubjectId: knownIds.movieboxId || '',
-        sources: allSources,
-        streams: allSources,
+        requestedAudio,
+        requestedAudioAvailable: audioPreferenceSatisfied(rankedSources, audioPreference),
+        sources: rankedSources,
+        streams: rankedSources,
         subtitles: allSubtitles,
+        languages: allLanguages,
+        activeLanguageId,
         providerStatuses,
         message: null
       };
@@ -369,6 +435,8 @@ export class PlaybackEngine {
       state: finalStatus,
       sources: [],
       subtitles: [],
+      languages: [],
+      activeLanguageId: '',
       providerStatuses,
       message: providerStatuses.find((p) => p.status === finalStatus)?.message || 'No stream available.'
     };

@@ -8,6 +8,7 @@ import { MXPlayerProvider } from './playback/providers/mxPlayerProvider.mjs';
 import { AniFlowProvider } from './playback/providers/aniFlowProvider.mjs';
 import { HiAnimeProvider } from './playback/providers/hiAnimeProvider.mjs';
 import { AniWorldProvider } from './playback/providers/aniWorldProvider.mjs';
+import { AnimeToshoProvider } from './playback/providers/animeToshoProvider.mjs';
 import { TuiProvider } from './playback/providers/tuiProvider.mjs';
 import { JellyfinProvider } from './playback/providers/jellyfinProvider.mjs';
 import { MetadataEnrichmentProvider } from './playback/providers/metadataEnrichmentProvider.mjs';
@@ -308,6 +309,18 @@ export async function createCineVaultBackend(options = {}) {
       timeoutMs: Number(env.ANIWORLD_PROVIDER_TIMEOUT_MS || 25000),
       fetchImpl: options.fetchImpl
     }),
+    new AnimeToshoProvider({
+      feedBaseUrl: env.ANIMETOSHO_FEED_BASE_URL || 'https://feed.animetosho.net',
+      resolverBaseUrl: env.ANIMETOSHO_RESOLVER_BASE_URL || '',
+      resolverToken: env.ANIMETOSHO_RESOLVER_INTERNAL_TOKEN || '',
+      torrentBridgeBaseUrl: env.TORRENT_BRIDGE_BASE_URL || '',
+      torrentBridgeToken: env.TORRENT_BRIDGE_INTERNAL_TOKEN || '',
+      enabled: String(env.ANIMETOSHO_PROVIDER_ENABLED || '').toLowerCase() === 'true',
+      timeoutMs: Number(env.ANIMETOSHO_RESOLVER_TIMEOUT_MS || 20000),
+      feedTimeoutMs: Number(env.ANIMETOSHO_FEED_TIMEOUT_MS || 12000),
+      maxCandidates: Number(env.ANIMETOSHO_MAX_CANDIDATES || 3),
+      fetchImpl: options.fetchImpl
+    }),
     new TuiProvider({
       baseUrl: env.TUI_PROVIDER_BASE_URL || '',
       internalToken: env.TUI_PROVIDER_INTERNAL_TOKEN || '',
@@ -334,9 +347,16 @@ export async function createCineVaultBackend(options = {}) {
   // IP-bound hosters (VOE/Filemoon) only answer the VPN egress that extracted
   // them. Wrap those sources in signed relay URLs served by this process.
   const playbackRelay = options.playbackRelay || new PlaybackRelay({
-    secret: env.PLAYBACK_RELAY_SECRET || env.ANIWORLD_PROVIDER_INTERNAL_TOKEN || '',
+    secret: env.PLAYBACK_RELAY_SECRET
+      || env.ANIWORLD_PROVIDER_INTERNAL_TOKEN
+      || env.ANIMETOSHO_RESOLVER_INTERNAL_TOKEN
+      || '',
     sidecarBaseUrl: env.ANIWORLD_PROVIDER_BASE_URL || '',
     internalToken: env.ANIWORLD_PROVIDER_INTERNAL_TOKEN || '',
+    resolverBaseUrl: env.ANIMETOSHO_RESOLVER_BASE_URL || '',
+    resolverToken: env.ANIMETOSHO_RESOLVER_INTERNAL_TOKEN || '',
+    torrentBaseUrl: env.TORRENT_BRIDGE_BASE_URL || '',
+    torrentToken: env.TORRENT_BRIDGE_INTERNAL_TOKEN || '',
     publicBaseUrl: env.PUBLIC_BASE_URL || '',
     ttlSec: Number(env.PLAYBACK_RELAY_TTL_SECONDS || 21600),
     fetchImpl: options.fetchImpl
@@ -674,6 +694,7 @@ export async function createCineVaultBackend(options = {}) {
           releaseDate: url.searchParams.get('releaseDate') || '',
           status: url.searchParams.get('status') || '',
           mediaType: url.searchParams.get('mediaType') || 'MOVIE',
+          audioPreference: (url.searchParams.get('audio') || 'sub').toLowerCase() === 'dub' ? 'dub' : 'sub',
           hints: extractHintsFromQuery(url.searchParams)
         });
         return sendJson(res, 200, playbackRelay.wrapOutcome(result, playbackRelay.resolveOrigin(req)), corsHeaders);

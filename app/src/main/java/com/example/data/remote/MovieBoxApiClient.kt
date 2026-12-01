@@ -375,7 +375,8 @@ class MovieBoxApiClient(
         if (mode == StreamRoutingMode.DIRECT) return rawUrl
         // Avoid double-wrapping URLs already routed through proxy-media or play-compat
         if (rawUrl.contains(config.endpoints.proxyMediaPath) ||
-            rawUrl.contains(config.endpoints.playCompatPath)
+            rawUrl.contains(config.endpoints.playCompatPath) ||
+            rawUrl.contains("/api/playback/relay")
         ) {
             return rawUrl
         }

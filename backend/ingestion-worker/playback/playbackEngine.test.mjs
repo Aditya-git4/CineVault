@@ -81,12 +81,15 @@ test('HTTP server exposes /health, /api/playback/health, and /api/playback/provi
     const pRes = await fetch(`${baseUrl}/api/playback/providers`);
     assert.equal(pRes.status, 200);
     const pBody = await pRes.json();
-    assert.equal(pBody.providers.length, 7);
+    assert.equal(pBody.providers.length, 8);
     const jf = pBody.providers.find((p) => p.id === 'jellyfin');
     assert.equal(jf.enabled, false);
     const aniworld = pBody.providers.find((p) => p.id === 'aniworld');
     assert.ok(aniworld, 'aniworld provider must be registered');
     assert.equal(aniworld.enabled, false, 'aniworld must stay opt-in');
+    const animetosho = pBody.providers.find((p) => p.id === 'animetosho');
+    assert.ok(animetosho, 'animetosho provider must be registered');
+    assert.equal(animetosho.enabled, false, 'animetosho must stay opt-in');
   });
 });
 

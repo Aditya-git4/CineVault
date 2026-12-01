@@ -1,0 +1,16 @@
+{
+  "name": "cinevault-torrent-bridge",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Internal HTTP range bridge that turns a magnet link into a seekable video stream for CineVault",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "dependencies": {
+    "webtorrent": "^2.5.1"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

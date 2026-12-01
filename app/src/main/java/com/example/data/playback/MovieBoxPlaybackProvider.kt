@@ -576,7 +576,8 @@ class MovieBoxPlaybackProvider(
         val rawUrl = resolveAbsoluteUrl(source.url, base)
         if (mode == StreamRoutingMode.DIRECT || !config.isConfigured) return rawUrl
         if (rawUrl.contains(config.endpoints.proxyMediaPath) ||
-            rawUrl.contains(config.endpoints.playCompatPath)
+            rawUrl.contains(config.endpoints.playCompatPath) ||
+            rawUrl.contains("/api/playback/relay")
         ) {
             return rawUrl
         }
@@ -1131,11 +1132,12 @@ class MovieBoxPlaybackProvider(
         defaultSubjectId: String
     ): List<PlaybackLanguageOption> {
         val result = mutableListOf<PlaybackLanguageOption>()
-        val dubArr = firstArray(container, "dubs", "languages", "audioLanguages", "resources")
-            ?: firstArray(subjectObj, "dubs", "languages", "audioLanguages", "resources")
-            ?: firstArray(resourceObj, "dubs", "languages", "audioLanguages")
+        // Check for new languages array format from AniWorld sidecar
+        val langArr = firstArray(container, "languages", "availableLanguages", "dubs", "audioLanguages", "resources")
+            ?: firstArray(subjectObj, "languages", "availableLanguages", "dubs", "audioLanguages", "resources")
+            ?: firstArray(resourceObj, "languages", "availableLanguages", "dubs", "audioLanguages")
 
-        dubArr?.forEachIndexed { idx, elem ->
+        langArr?.forEachIndexed { idx, elem ->
             when (elem) {
                 is JsonPrimitive -> {
                     val text = elem.contentOrNull?.trim().orEmpty()
@@ -1144,17 +1146,19 @@ class MovieBoxPlaybackProvider(
                     }
                 }
                 is JsonObject -> {
-                    val label = firstString(elem, "lanName", "label", "name", "language", "title")
+                    val label = firstString(elem, "label", "lanName", "name", "language", "title")
                     if (label.isNotBlank()) {
+                        val id = firstString(elem, "id").ifBlank { "lang_$idx" }
                         val subId = firstString(elem, "subjectId", "subject_id", "id").ifBlank { defaultSubjectId }
-                        val code = firstString(elem, "lan", "lanCode", "languageCode", "code")
+                        val code = firstString(elem, "languageCode", "lan", "lanCode", "code").ifBlank { label.take(2).lowercase(Locale.US) }
+                        val isDub = elem.bool("isDub", false)
                         result.add(
                             PlaybackLanguageOption(
-                                id = firstString(elem, "id", "lanCode").ifBlank { "lang_$idx" },
+                                id = id,
                                 label = label,
                                 languageCode = code,
                                 subjectId = subId,
-                                isDub = elem.bool("isDub", subId != defaultSubjectId)
+                                isDub = isDub
                             )
                         )
                     }

@@ -57,7 +57,8 @@ data class PlayerUiState(
     val isAuthenticated: Boolean = false,
     val activeProviderLabel: String = "",
     val isDiagnosticSample: Boolean = false,
-    val streamReloadCounter: Int = 0
+    val streamReloadCounter: Int = 0,
+    val audioPreference: String = "sub" // "sub" or "dub"
 ) {
     val playableSources: List<PlaybackSource>
         get() = bundle?.playableSources.orEmpty()
@@ -112,8 +113,27 @@ class PlayerViewModel(
     private var cachedExternalIds: ExternalIdSet = ExternalIdSet()
     private var cachedOriginalTitle: String = ""
     private var cachedReleaseYear: String = ""
+    private var cachedAlternateTitles: List<String> = emptyList()
     private var lastSavedPositionMs: Long = -1L
     private var loadJob: Job? = null
+
+    // In-memory bundle cache keyed by (mediaId, season, episode, audio) for ~3-5 min
+    private data class BundleCacheKey(
+        val mediaId: String,
+        val season: Int,
+        val episode: Int,
+        val audio: String
+    )
+    private data class BundleCacheEntry(
+        val bundle: PlaybackBundle,
+        val cachedAt: Long
+    )
+    private val bundleCache = mutableMapOf<BundleCacheKey, BundleCacheEntry>()
+    private val bundleCacheTtlMs = 180_000L // 3 minutes
+
+    // Next-episode prefetch: track last prefetched key to avoid duplicate fetches
+    private var lastPrefetchedKey: BundleCacheKey? = null
+    private val prefetchThresholdMs = 90_000L // Prefetch when ~90 seconds remaining
 
     fun loadStream(
         canonicalMediaId: String,
@@ -129,19 +149,25 @@ class PlayerViewModel(
         resumePositionMs: Long,
         seasonEpisodes: List<EpisodeNavItem> = emptyList(),
         languageSubjectId: String? = null,
+        audioPreference: String? = null,
         externalIds: ExternalIdSet = ExternalIdSet(),
         originalTitle: String = "",
-        releaseYear: String = ""
+        releaseYear: String = "",
+        alternateTitles: List<String> = emptyList()
     ) {
         loadJob?.cancel()
         if (externalIds != ExternalIdSet()) cachedExternalIds = externalIds
         if (originalTitle.isNotBlank()) cachedOriginalTitle = originalTitle
         if (releaseYear.isNotBlank()) cachedReleaseYear = releaseYear
+        if (alternateTitles.isNotEmpty()) cachedAlternateTitles = alternateTitles
 
         loadJob = viewModelScope.launch {
             val cfg = serverConfigRepository.configFlow.first()
             cachedConfig = cfg
             lastSavedPositionMs = -1L
+
+            // Use audioPreference from parameter, falling back to persisted preference
+            val effectiveAudioPref = audioPreference ?: cfg.preferredAudio
 
             // Explicit authorized diagnostic HLS sample mode (only triggered from Server screen diagnostic button)
             if (canonicalMediaId == DIAGNOSTIC_SAMPLE_MEDIA_ID) {
@@ -171,12 +197,13 @@ class PlayerViewModel(
                     activePlaybackUrl = sampleSource.url,
                     activeMimeType = StreamFormat.HLS.mimeType,
                     activeHeaders = emptyMap(),
-                    playbackSpeed = cfg.preferredSpeed,
+                    playbackSpeed = cfg.pferredSpeed,
                     routingMode = StreamRoutingMode.DIRECT,
                     isAuthenticated = !currentUserId.isNullOrBlank(),
                     activeProviderLabel = "Diagnostic Sample",
                     isDiagnosticSample = true,
-                    streamReloadCounter = _uiState.value.streamReloadCounter + 1
+                    streamReloadCounter = _uiState.value.streamReloadCounter + 1,
+                    audioPreference = effectiveAudioPref
                 )
                 return@launch
             }
@@ -214,7 +241,8 @@ class PlayerViewModel(
                 routingMode = cfg.routingMode,
                 authToken = cfg.authToken,
                 isAuthenticated = !currentUserId.isNullOrBlank(),
-                streamReloadCounter = _uiState.value.streamReloadCounter + 1
+                streamReloadCounter = _uiState.value.streamReloadCounter + 1,
+                audioPreference = effectiveAudioPref
             )
 
             try {
@@ -243,6 +271,48 @@ class PlayerViewModel(
                     resolvedMbId = avail.movieboxSubjectId
                 }
 
+                // Check in-memory bundle cache before doing a fresh resolution
+                val cacheKey = BundleCacheKey(
+                    mediaId = canonicalMediaId,
+                    season = seasonNumber.coerceAtLeast(0),
+                    episode = episodeNumber.coerceAtLeast(0),
+                    audio = effectiveAudioPref
+                )
+                val cachedEntry = bundleCache[cacheKey]
+                if (cachedEntry != null && (System.currentTimeMillis() - cachedEntry.cachedAt) < bundleCacheTtlMs) {
+                    val cachedOutcome = MovieBoxPlaybackProvider.StreamResolutionOutcome(
+                        state = PlaybackAvailabilityState.AVAILABLE,
+                        bundle = cachedEntry.bundle
+                    )
+                    // Use cached bundle for immediate playback
+                    val bundle = cachedEntry.bundle
+                    val playable = bundle.playableSources.orEmpty()
+                    if (playable.isNotEmpty()) {
+                        val preferredIdx = pickPreferredSourceIndex(playable, cfg.preferredQuality, effectiveAudioPref)
+                        val selectedSource = playable[preferredIdx]
+                        val playbackUrl = playbackRepository.applyRoutingMode(selectedSource, cfg, cfg.routingMode)
+                        val defaultSub = pickDefaultSubtitle(bundle.subtitles, cfg.preferredSubtitleLang)
+                        val providerLabel = selectedSource.providerName.ifBlank { bundle.providerName.ifBlank { bundle.resolvedVia } }
+
+                        _uiState.value = _uiState.value.copy(
+                            isLoading = false,
+                            availabilityState = PlaybackAvailabilityState.AVAILABLE,
+                            error = null,
+                            errorDetailHint = "",
+                            movieboxSubjectId = bundle.movieboxSubjectId.ifBlank { resolvedMbId },
+                            bundle = bundle,
+                            activeSourceIndex = preferredIdx,
+                            activePlaybackUrl = playbackUrl,
+                            activeMimeType = if (cfg.routingMode == StreamRoutingMode.DIRECT) selectedSource.format.mimeType else null,
+                            activeHeaders = buildHeaders(selectedSource, cfg),
+                            selectedSubtitleId = defaultSub?.id,
+                            activeLanguageSubjectId = languageSubjectId ?: bundle.activeLanguageId,
+                            activeProviderLabel = providerLabel,
+                            audioPreference = effectiveAudioPref
+                        )
+                    }
+                }
+
                 // Always resolve FRESH stream URLs on demand (never read stale URLs from Firestore)
                 val outcome = playbackRepository.resolveFreshStreams(
                     canonicalMediaId = canonicalMediaId,
@@ -250,18 +320,20 @@ class PlayerViewModel(
                     seasonNumber = seasonNumber,
                     episodeNumber = episodeNumber,
                     languageSubjectId = languageSubjectId,
+                    audioPreference = effectiveAudioPref,
                     mediaType = mediaType,
                     title = title,
                     originalTitle = cachedOriginalTitle,
                     releaseYear = cachedReleaseYear,
                     externalIds = cachedExternalIds,
+                    alternateTitles = cachedAlternateTitles,
                     configOverride = cfg
                 )
 
                 val bundle = outcome.bundle
                 val playable = bundle?.playableSources.orEmpty()
                 if (outcome.state == PlaybackAvailabilityState.AVAILABLE && bundle != null && playable.isNotEmpty()) {
-                    val preferredIdx = pickPreferredSourceIndex(playable, cfg.preferredQuality)
+                    val preferredIdx = pickPreferredSourceIndex(playable, cfg.preferredQuality, effectiveAudioPref)
                     val selectedSource = playable[preferredIdx]
                     val playbackUrl = playbackRepository.applyRoutingMode(selectedSource, cfg, cfg.routingMode)
                     val defaultSub = pickDefaultSubtitle(bundle.subtitles, cfg.preferredSubtitleLang)
@@ -280,8 +352,17 @@ class PlayerViewModel(
                         activeHeaders = buildHeaders(selectedSource, cfg),
                         selectedSubtitleId = defaultSub?.id,
                         activeLanguageSubjectId = languageSubjectId ?: bundle.activeLanguageId,
-                        activeProviderLabel = providerLabel
+                        activeProviderLabel = providerLabel,
+                        audioPreference = effectiveAudioPref
                     )
+
+                    // Store in in-memory bundle cache for seamless episode handoffs
+                    if (bundle != null) {
+                        bundleCache[cacheKey] = BundleCacheEntry(
+                            bundle = bundle,
+                            cachedAt = System.currentTimeMillis()
+                        )
+                    }
                 } else {
                     _uiState.value = _uiState.value.copy(
                         isLoading = false,
@@ -290,6 +371,10 @@ class PlayerViewModel(
                         errorDetailHint = outcome.detailHint
                     )
                 }
+
+                // Next-episode prefetch once we are playing (approx. 90s in)
+                maybePrefetchNextEpisode()
+            } catch (ce: CancellationException) {
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Exception) {
@@ -319,7 +404,8 @@ class PlayerViewModel(
             totalEpisodesInSeason = state.totalEpisodesInSeason,
             resumePositionMs = currentPositionMs.coerceAtLeast(0L),
             seasonEpisodes = state.seasonEpisodes,
-            languageSubjectId = state.activeLanguageSubjectId.ifBlank { null }
+            languageSubjectId = state.activeLanguageSubjectId.ifBlank { null },
+            audioPreference = state.audioPreference
         )
     }
 
@@ -344,6 +430,8 @@ class PlayerViewModel(
         val state = _uiState.value
         val targetLangId = option.subjectId.ifBlank { option.id }
         if (targetLangId.isBlank()) return
+        // Determine audio preference from the selected language option
+        val audioPref = if (option.isDub) "dub" else "sub"
         loadStream(
             canonicalMediaId = state.canonicalMediaId,
             movieboxSubjectId = state.movieboxSubjectId,
@@ -357,8 +445,13 @@ class PlayerViewModel(
             totalEpisodesInSeason = state.totalEpisodesInSeason,
             resumePositionMs = currentPositionMs.coerceAtLeast(0L),
             seasonEpisodes = state.seasonEpisodes,
-            languageSubjectId = targetLangId
+            languageSubjectId = targetLangId,
+            audioPreference = audioPref
         )
+        // Persist the audio preference
+        viewModelScope.launch {
+            serverConfigRepository.updatePlaybackPreferences(preferredAudio = audioPref)
+        }
     }
 
     fun selectRoutingMode(mode: StreamRoutingMode, currentPositionMs: Long) {
@@ -409,6 +502,62 @@ class PlayerViewModel(
         playEpisode(nextItem.seasonNumber, nextItem.episodeNumber, nextItem.title)
     }
 
+    private fun maybePrefetchNextEpisode() {
+        val state = _uiState.value
+        if (!state.isEpisodic || state.durationMs <= 0L) return
+        val nextEpNum = state.episodeNumber + 1
+        if (!state.hasNextEpisode) return
+        val nextKey = BundleCacheKey(
+            mediaId = state.canonicalMediaId,
+            season = state.seasonNumber,
+            episode = nextEpNum,
+            audio = state.audioPreference
+        )
+        if (lastPrefetchedKey == nextKey && bundleCache.containsKey(nextKey)) return
+        if (bundleCache.containsKey(nextKey)) return
+
+        val nextItem = if (state.seasonEpisodes.isNotEmpty()) {
+            val idx = state.seasonEpisodes.indexOfFirst {
+                it.seasonNumber == state.seasonNumber && it.episodeNumber == state.episodeNumber
+            }
+            state.seasonEpisodes.getOrNull(idx + 1)
+        } else {
+            EpisodeNavItem(state.seasonNumber, nextEpNum, "Episode $nextEpNum")
+        } ?: return
+
+        viewModelScope.launch {
+            try {
+                val cfg = serverConfigRepository.configFlow.first()
+                playbackRepository.resolveFreshStreams(
+                    canonicalMediaId = state.canonicalMediaId,
+                    movieboxSubjectIdHint = state.movieboxSubjectId,
+                    seasonNumber = state.seasonNumber,
+                    episodeNumber = nextEpNum,
+                    languageSubjectId = state.activeLanguageSubjectId.takeIf { it.isNotBlank() },
+                    audioPreference = state.audioPreference,
+                    mediaType = state.mediaType,
+                    title = state.title,
+                    originalTitle = cachedOriginalTitle,
+                    releaseYear = cachedReleaseYear,
+                    externalIds = cachedExternalIds,
+                    alternateTitles = cachedAlternateTitles,
+                    configOverride = cfg
+                ).let { outcome ->
+                    val bundle = outcome.bundle
+                    if (outcome.state == PlaybackAvailabilityState.AVAILABLE && bundle != null && bundle.playableSources.isNotEmpty()) {
+                        bundleCache[nextKey] = BundleCacheEntry(
+                            bundle = bundle,
+                            cachedAt = System.currentTimeMillis()
+                        )
+                        lastPrefetchedKey = nextKey
+                    }
+                }
+            } catch (_: Exception) {
+                // Prefetch is best-effort; ignore failures
+            }
+        }
+    }
+
     fun playPreviousEpisode() {
         val state = _uiState.value
         if (!state.hasPreviousEpisode) return
@@ -439,7 +588,8 @@ class PlayerViewModel(
             totalEpisodesInSeason = state.totalEpisodesInSeason,
             resumePositionMs = 0L,
             seasonEpisodes = state.seasonEpisodes,
-            languageSubjectId = state.activeLanguageSubjectId.ifBlank { null }
+            languageSubjectId = state.activeLanguageSubjectId.ifBlank { null },
+            audioPreference = state.audioPreference
         )
     }
 
@@ -467,21 +617,43 @@ class PlayerViewModel(
         }
     }
 
-    private fun pickPreferredSourceIndex(sources: List<PlaybackSource>, preferredQuality: String): Int {
+    private fun pickPreferredSourceIndex(
+        sources: List<PlaybackSource>,
+        preferredQuality: String,
+        audioPreference: String = "sub"
+    ): Int {
         if (sources.isEmpty()) return 0
-        if (preferredQuality.equals("AUTO", ignoreCase = true)) return 0
-        val exactIdx = sources.indexOfFirst {
-            it.qualityLabel.equals(preferredQuality, ignoreCase = true)
+
+        // The backend ranks audio-aware, but the app also re-ranks by quality.
+        // Keep the requested audio kind inside that quality choice so a dub
+        // preference never silently selects a sub-only source.
+        val wantDub = audioPreference.equals("dub", ignoreCase = true)
+        val audioMatchedIndices = sources.indices.filter { idx ->
+            val language = sources[idx].language.lowercase()
+            val isMulti = language.contains("dual") || language.contains("multi")
+            if (wantDub) {
+                language.contains("dub") || isMulti
+            } else {
+                language.contains("sub") || isMulti || !language.contains("dub")
+            }
         }
-        if (exactIdx >= 0) return exactIdx
+        val candidateIndices = audioMatchedIndices.ifEmpty { sources.indices.toList() }
+
+        if (preferredQuality.equals("AUTO", ignoreCase = true)) return candidateIndices.first()
+
+        val exactIdx = candidateIndices.firstOrNull {
+            sources[it].qualityLabel.equals(preferredQuality, ignoreCase = true)
+        }
+        if (exactIdx != null) return exactIdx
+
         val targetHeight = preferredQuality.filter { it.isDigit() }.toIntOrNull()
         if (targetHeight != null) {
-            val closestIdx = sources.indices.minByOrNull { idx ->
+            val closestIdx = candidateIndices.minByOrNull { idx ->
                 kotlin.math.abs(sources[idx].heightPx - targetHeight)
             }
             if (closestIdx != null) return closestIdx
         }
-        return 0
+        return candidateIndices.first()
     }
 
     private fun pickDefaultSubtitle(tracks: List<SubtitleTrack>, preferredLang: String): SubtitleTrack? {

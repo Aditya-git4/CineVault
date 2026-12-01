@@ -35,6 +35,17 @@ const FORWARD_HEADERS = [
 ];
 
 const RELAY_PATH = '/api/playback/relay';
+const ROUTE_FRAGMENT = '#cinevault-route=';
+
+function splitRoute(target = '') {
+  const value = String(target);
+  const index = value.indexOf(ROUTE_FRAGMENT);
+  if (index < 0) return { route: 'aniworld', target: value };
+  return {
+    route: value.slice(index + ROUTE_FRAGMENT.length) || 'aniworld',
+    target: value.slice(0, index)
+  };
+}
 
 /** True when the target should be parsed and rewritten as an HLS playlist. */
 export function isHlsTarget(target, contentType = '') {
@@ -109,6 +120,10 @@ export class PlaybackRelay {
     secret = '',
     sidecarBaseUrl = '',
     internalToken = '',
+    resolverBaseUrl = '',
+    resolverToken = '',
+    torrentBaseUrl = '',
+    torrentToken = '',
     publicBaseUrl = '',
     ttlSec = 21600,
     fetchImpl = fetch
@@ -116,25 +131,37 @@ export class PlaybackRelay {
     this.secret = String(secret || '');
     this.sidecarBaseUrl = String(sidecarBaseUrl || '').trim().replace(/\/+$/, '');
     this.internalToken = String(internalToken || '');
+    this.resolverBaseUrl = String(resolverBaseUrl || '').trim().replace(/\/+$/, '');
+    this.resolverToken = String(resolverToken || '');
+    this.torrentBaseUrl = String(torrentBaseUrl || '').trim().replace(/\/+$/, '');
+    this.torrentToken = String(torrentToken || '');
     this.publicBaseUrl = String(publicBaseUrl || '').trim().replace(/\/+$/, '');
     this.ttlSec = Math.max(60, Number(ttlSec) || 21600);
     this.fetchImpl = fetchImpl;
   }
 
   get enabled() {
-    return Boolean(this.secret && this.sidecarBaseUrl && this.internalToken);
+    const aniworldReady = Boolean(this.sidecarBaseUrl && this.internalToken);
+    const torrentReady = Boolean(this.torrentBaseUrl && this.torrentToken);
+    const resolverReady = Boolean(this.resolverBaseUrl && this.resolverToken);
+    return Boolean(this.secret && (aniworldReady || torrentReady || resolverReady));
   }
 
-  signPath(target) {
+  signPath(target, route = 'aniworld') {
     const exp = Math.floor(Date.now() / 1000) + this.ttlSec;
-    const payload = `${exp}.${target}`;
+    // The route travels as a fragment: it is covered by the signature but
+    // never sent to the upstream server, so no raw URL leaks to the player.
+    const signedTarget = route && route !== 'aniworld'
+      ? `${target}${ROUTE_FRAGMENT}${route}`
+      : target;
+    const payload = `${exp}.${signedTarget}`;
     const sig = crypto.createHmac('sha256', this.secret).update(payload).digest('base64url');
-    const encoded = Buffer.from(target, 'utf8').toString('base64url');
+    const encoded = Buffer.from(signedTarget, 'utf8').toString('base64url');
     return `${RELAY_PATH}?e=${exp}&s=${sig}&u=${encoded}`;
   }
 
-  signUrl(target, origin) {
-    return `${origin}${this.signPath(target)}`;
+  signUrl(target, origin, route = 'aniworld') {
+    return `${origin}${this.signPath(target, route)}`;
   }
 
   resolveOrigin(req) {
@@ -161,8 +188,9 @@ export class PlaybackRelay {
   }
 
   /**
-   * Wrap IP-bound provider sources in signed relay URLs. Provider-agnostic in
-   * shape, but only AniWorld sources are affected; everything else is returned
+   * Wrap provider sources that cannot be fetched by the phone in signed relay
+   * URLs: AniWorld hosters (IP-bound), AnimeTosho DDL hosts (anti-bot gated)
+   * and AnimeTosho torrents (internal bridge). Everything else is returned
    * untouched so MovieBox / TUI / Jellyfin keep their direct CDN links.
    */
   wrapOutcome(outcome, origin) {
@@ -170,8 +198,19 @@ export class PlaybackRelay {
     const wrap = (source) => {
       if (!source || !isHttpUrl(source.uri)) return source;
       const id = String(source.sourceProviderId || '');
-      if (!/^aniworld/i.test(id)) return source;
-      return { ...source, uri: this.signUrl(source.uri, origin), headers: {}, relayed: true };
+      // AniWorld hosters are IP-bound to the VPN egress. AnimeTosho DDL hosts
+      // are anti-bot gated and also benefit from the resolver's VPN egress,
+      // while torrent sources point at an internal service. All must be
+      // re-exposed through this relay.
+      let route = '';
+      if (/^aniworld/i.test(id)) route = 'aniworld';
+      else if (/^animetosho:/i.test(id) && /torrent/i.test(id)) route = 'torrent';
+      else if (/^animetosho:/i.test(id)) route = 'animetosho';
+      if (!route) return source;
+      // Keep resolver-supplied request headers (Referer/Cookie) for DDL hosts
+      // so the player forwards them to the relay, which passes them upstream.
+      const headers = route === 'animetosho' ? (source.headers || {}) : {};
+      return { ...source, uri: this.signUrl(source.uri, origin, route), headers, relayed: true };
     };
 
     const sources = Array.isArray(outcome.sources) ? outcome.sources.map(wrap) : outcome.sources;
@@ -179,15 +218,50 @@ export class PlaybackRelay {
     return { ...outcome, sources, streams };
   }
 
-  async proxy(req, res, target, corsHeaders = {}) {
+  async proxy(req, res, signedTarget, corsHeaders = {}) {
     const origin = this.resolveOrigin(req);
-    const headers = { 'X-Internal-Token': this.internalToken };
+    const { route, target } = splitRoute(signedTarget);
+
+    const isTorrentBridge = route === 'torrent'
+      || (Boolean(this.torrentBaseUrl) && target.startsWith(`${this.torrentBaseUrl}/`));
+
+    let token = this.internalToken;
+    let upstreamUrl = '';
+
+    if (isTorrentBridge) {
+      if (!this.torrentBaseUrl) {
+        res.writeHead(503, { 'Content-Type': 'application/json', ...corsHeaders });
+        return res.end(JSON.stringify({ error: 'Torrent relay upstream is not configured.' }));
+      }
+      token = this.torrentToken;
+      upstreamUrl = target;
+    } else if (route === 'animetosho') {
+      if (!this.resolverBaseUrl || !this.resolverToken) {
+        res.writeHead(503, { 'Content-Type': 'application/json', ...corsHeaders });
+        return res.end(JSON.stringify({ error: 'AnimeTosho relay upstream is not configured.' }));
+      }
+      token = this.resolverToken;
+      const params = new URLSearchParams({ url: target });
+      const referer = String(req.headers?.referer || '').trim();
+      const cookie = String(req.headers?.cookie || '').trim();
+      if (referer) params.set('referer', referer);
+      if (cookie) params.set('cookie', cookie);
+      upstreamUrl = `${this.resolverBaseUrl}/api/animetosho/fetch?${params.toString()}`;
+    } else {
+      if (!this.sidecarBaseUrl) {
+        res.writeHead(503, { 'Content-Type': 'application/json', ...corsHeaders });
+        return res.end(JSON.stringify({ error: 'Relay upstream is not configured.' }));
+      }
+      upstreamUrl = `${this.sidecarBaseUrl}/api/aniworld/fetch?url=${encodeURIComponent(target)}`;
+    }
+
+    const headers = { 'X-Internal-Token': token };
     if (req.headers?.range) headers.Range = String(req.headers.range);
 
     let upstream;
     try {
       upstream = await this.fetchImpl(
-        `${this.sidecarBaseUrl}/api/aniworld/fetch?url=${encodeURIComponent(target)}`,
+        upstreamUrl,
         { method: 'GET', headers, redirect: 'follow' }
       );
     } catch (err) {
@@ -209,7 +283,7 @@ export class PlaybackRelay {
     if (isHlsTarget(target, contentType)) {
       const finalUrl = upstream.headers.get('x-upstream-url') || target;
       const text = await upstream.text();
-      const rewritten = rewriteHlsPlaylist(text, finalUrl, (url) => this.signUrl(url, origin));
+      const rewritten = rewriteHlsPlaylist(text, finalUrl, (url) => this.signUrl(url, origin, route));
       res.writeHead(upstream.status, {
         'Content-Type': 'application/vnd.apple.mpegurl',
         'Cache-Control': 'no-store',

@@ -138,6 +138,7 @@ data class ServerConfig(
     val preferredQuality: String = "AUTO",
     val preferredSpeed: Float = 1.0f,
     val preferredSubtitleLang: String = "English",
+    val preferredAudio: String = "sub", // "sub" or "dub"
     val endpoints: EndpointPaths = EndpointPaths(),
     val recentSearches: List<String> = emptyList()
 ) {

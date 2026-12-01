@@ -178,12 +178,14 @@ export class AniWorldProvider {
     return resp.data.seasons;
   }
 
-  async resolveSources({ externalId, season = 1, episode = 1, audioPreference = 'sub' }) {
+  async resolveSources({ externalId, season = 1, episode = 1, audioPreference = 'sub', languageId = '' }) {
     if (!this.enabled) {
       return {
         status: PLAYBACK_STATUS.PROVIDER_UNAVAILABLE,
         sources: [],
         subtitles: [],
+        languages: [],
+        activeLanguageId: '',
         message: 'AniWorld provider is disabled.'
       };
     }
@@ -194,6 +196,8 @@ export class AniWorldProvider {
         status: PLAYBACK_STATUS.NO_PROVIDER_MATCH,
         sources: [],
         subtitles: [],
+        languages: [],
+        activeLanguageId: '',
         message: 'Invalid AniWorld external id.'
       };
     }
@@ -204,6 +208,9 @@ export class AniWorldProvider {
       episode: String(Math.max(1, Number(episode) || 1)),
       audio: audioPreference === 'dub' ? 'dub' : 'sub'
     });
+    if (languageId) {
+      params.set('language', languageId);
+    }
 
     const resp = await this.getJson(`/api/aniworld/sources?${params.toString()}`);
 
@@ -212,6 +219,8 @@ export class AniWorldProvider {
         status: PLAYBACK_STATUS.AUTHENTICATION_REQUIRED,
         sources: [],
         subtitles: [],
+        languages: [],
+        activeLanguageId: '',
         message: 'AniWorld sidecar rejected the internal token.'
       };
     }
@@ -233,11 +242,19 @@ export class AniWorldProvider {
       .map((subtitle, index) => normalizeSubtitle(subtitle, index))
       .filter(Boolean);
 
+    // Extract language options from sidecar response
+    const languages = Array.isArray(payload.availableLanguages) ? payload.availableLanguages : [];
+    const activeLanguageId = languages.length > 0
+      ? languages.find(l => l.label === payload.language)?.id || languages[0].id
+      : '';
+
     if (sources.length > 0) {
       return {
         status: PLAYBACK_STATUS.AVAILABLE,
         sources,
         subtitles,
+        languages,
+        activeLanguageId,
         message: payload.hoster ? `AniWorld via ${payload.hoster}` : null
       };
     }
@@ -248,6 +265,8 @@ export class AniWorldProvider {
         : PLAYBACK_STATUS.NO_STREAM_FOUND),
       sources: [],
       subtitles,
+      languages,
+      activeLanguageId,
       message: payload.message || 'AniWorld returned no playable stream.'
     };
   }

@@ -45,11 +45,23 @@ export function detectStreamFormat(uri = '', formatHint = '', mimeHint = '') {
     combined.includes('.wmv') ||
     combined.includes('.avi') ||
     combined.includes('magnet:') ||
-    combined.includes('torrent')
+    combined.includes('.torrent')
   ) {
     return { format: 'UNSUPPORTED', mimeType: null, supported: false };
   }
   return { format: 'UNKNOWN', mimeType: null, supported: true };
+}
+
+/**
+ * Normalize an arbitrary audio label into a stable audio kind used for
+ * audio-aware source ranking: dub | sub | multi | original.
+ */
+export function deriveAudioKind(audioLanguage = '') {
+  const value = String(audioLanguage || '').toLowerCase();
+  if (/\bdual[\s-]?audio\b|\bmulti[\s-]?audio\b|\bmuti\b|\bmulti\b(?![\s-]*sub)/.test(value)) return 'multi';
+  if (/\bdub\b|\bdubbed\b|english dub/.test(value)) return 'dub';
+  if (/\bsub\b|\bsubtitled\b/.test(value)) return 'sub';
+  return 'original';
 }
 
 export function normalizeQualityLabel(raw = '') {
@@ -94,6 +106,8 @@ export function normalizeSource(raw) {
   const subtitles = Array.isArray(raw.subtitles)
     ? raw.subtitles.map(normalizeSubtitle).filter(Boolean)
     : [];
+  const audioLanguage = String(raw.audioLanguage || raw.language || 'Original');
+  const audioKind = String(raw.audioKind || deriveAudioKind(audioLanguage)).toLowerCase();
 
   return {
     provider: String(raw.provider || 'unknown'),
@@ -106,7 +120,8 @@ export function normalizeSource(raw) {
     heightPx,
     codec: String(raw.codec || ''),
     sizeLabel: String(raw.sizeLabel || raw.size || ''),
-    audioLanguage: String(raw.audioLanguage || raw.language || 'Original'),
+    audioLanguage,
+    audioKind: ['dub', 'sub', 'multi', 'original'].includes(audioKind) ? audioKind : 'original',
     uri,
     headers,
     subtitles,

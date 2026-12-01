@@ -51,10 +51,19 @@ HOSTER_ORDER = [
 ]
 INCLUDE_MOVIES = os.environ.get("ANIWORLD_INCLUDE_MOVIES", "").lower() in {"1", "true", "yes"}
 SEARCH_TTL_SECONDS = int(os.environ.get("ANIWORLD_SEARCH_CACHE_SECONDS", "120"))
-SOURCE_TTL_SECONDS = int(os.environ.get("ANIWORLD_SOURCE_CACHE_SECONDS", "60"))
+SOURCE_TTL_SECONDS = int(os.environ.get("ANIWORLD_SOURCE_CACHE_SECONDS", "300"))
 MAX_SEARCH_RESULTS = int(os.environ.get("ANIWORLD_MAX_SEARCH_RESULTS", "15"))
+HOSTER_TIMEOUT_SECONDS = int(os.environ.get("ANIWORLD_HOSTER_TIMEOUT_SECONDS", "12"))
 
 LANG_LABELS = ("German Dub", "English Sub", "German Sub", "English Dub")
+
+# Language metadata for UI
+LANGUAGE_OPTIONS = {
+    "German Dub": {"id": "de-dub", "label": "German Dub", "isDub": True},
+    "English Sub": {"id": "en-sub", "label": "English Sub", "isDub": False},
+    "German Sub": {"id": "de-sub", "label": "German Sub", "isDub": False},
+    "English Dub": {"id": "en-dub", "label": "English Dub", "isDub": True},
+}
 
 SITE_BASE = {
     # AniWorld series:  https://aniworld.to/anime/stream/<slug>
@@ -220,20 +229,24 @@ def intro_skip_from(episode, timeout_seconds: float = 3.0) -> dict[str, float] |
             return None
 
 
-def available_languages(episode) -> list[str]:
-    """Map AniWorld's (Audio, Subtitles) keys back to display labels."""
-    labels: list[str] = []
+def available_languages(episode) -> list[dict[str, Any]]:
+    """Map AniWorld's (Audio, Subtitles) keys back to display label objects."""
+    options: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
     try:
         from aniworld.config import INVERSE_LANG_KEY_MAP, LANG_LABELS as SITE_LANG_LABELS
 
         for key in (episode.provider_data or {}):
             lang_key = INVERSE_LANG_KEY_MAP.get(key)
             label = SITE_LANG_LABELS.get(lang_key) if lang_key else None
-            if label and label not in labels:
-                labels.append(label)
+            if label and label in LANGUAGE_OPTIONS:
+                lang_info = LANGUAGE_OPTIONS[label]
+                if lang_info["id"] not in seen_ids:
+                    seen_ids.add(lang_info["id"])
+                    options.append(lang_info)
     except Exception:  # noqa: BLE001
         pass
-    return labels
+    return options
 
 
 # --------------------------------------------------------------------------- #
@@ -392,13 +405,14 @@ def sources(
         instance.selected_language = lang
 
         providers = list(instance.available_providers(lang) or ())
+        lang_options = available_languages(instance)
         if not providers:
             return {
                 "status": "NO_STREAM_FOUND",
                 "sources": [],
                 "subtitles": [],
                 "language": lang,
-                "availableLanguages": available_languages(instance),
+                "availableLanguages": lang_options,
                 "message": f"No hoster offers '{lang}' for this episode.",
             }
 
@@ -406,47 +420,62 @@ def sources(
         # arbitrary providers (e.g., VOE) that may trigger CAPTCHAs or be unreliable.
         ordered = [h for h in HOSTER_ORDER if h in providers]
 
-        attempts: list[dict[str, Any]] = []
-        for hoster in ordered:
+        # Race hosters in parallel with a per-hoster timeout for speed.
+        import concurrent.futures
+
+        def try_hoster(hoster: str) -> dict[str, Any]:
             try:
                 instance.selected_provider = hoster  # resets cached redirect/provider URL
                 stream = instance.stream_url
             except Exception as exc:  # noqa: BLE001 - try the next hoster
-                attempts.append({"provider": hoster, "status": "FAILED", "message": str(exc)[:240]})
-                continue
+                return {"provider": hoster, "status": "FAILED", "message": str(exc)[:240], "stream": None}
             if not stream:
-                attempts.append({"provider": hoster, "status": "NO_STREAM_FOUND"})
-                continue
-
+                return {"provider": hoster, "status": "NO_STREAM_FOUND", "stream": None}
             intro = intro_skip_from(instance, timeout_seconds=3.0)
             origin = SITE_BASE[site].split("/anime/")[0].split("/serie/")[0]
             return {
+                "provider": hoster,
                 "status": "AVAILABLE",
-                "sources": [
-                    {
-                        "uri": stream,
-                        "quality": "Auto",
-                        "audioLanguage": lang,
-                        "provider": "AniWorld",
-                        "sourceProviderId": f"aniworld:{site}:{hoster.lower()}",
-                        "headers": {"Referer": origin + "/", "User-Agent": "Mozilla/5.0"},
-                        "introSkip": intro,
-                    }
-                ],
-                "subtitles": [],
-                "language": lang,
-                "hoster": hoster,
-                "attempts": attempts,
-                "message": None,
+                "stream": stream,
+                "intro": intro,
+                "origin": origin,
             }
 
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(ordered)) as executor:
+            futures = {executor.submit(try_hoster, h): h for h in ordered}
+            for future in concurrent.futures.as_completed(futures, timeout=HOSTER_TIMEOUT_SECONDS):
+                result = future.result()
+                if result["status"] == "AVAILABLE" and result["stream"]:
+                    return {
+                        "status": "AVAILABLE",
+                        "sources": [
+                            {
+                                "uri": result["stream"],
+                                "quality": "Auto",
+                                "audioLanguage": lang,
+                                "provider": "AniWorld",
+                                "sourceProviderId": f"aniworld:{site}:{result['provider'].lower()}",
+                                "headers": {"Referer": result["origin"] + "/", "User-Agent": "Mozilla/5.0"},
+                                "introSkip": result["intro"],
+                            }
+                        ],
+                        "subtitles": [],
+                        "language": lang,
+                        "availableLanguages": lang_options,
+                        "hoster": result["provider"],
+                        "message": None,
+                    }
+
+        # If we get here, all hosters failed or timed out
+        attempts = [{"provider": h, "status": "TIMEOUT_OR_FAILED"} for h in ordered]
         return {
             "status": "NO_STREAM_FOUND",
             "sources": [],
             "subtitles": [],
             "language": lang,
+            "availableLanguages": lang_options,
             "attempts": attempts,
-            "message": "Every configured hoster failed for this episode.",
+            "message": "Every configured hoster failed or timed out for this episode.",
         }
 
     return cached(cache_key, SOURCE_TTL_SECONDS, load)

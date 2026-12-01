@@ -165,6 +165,7 @@ fun PlayerScreen(
     externalIds: ExternalIdSet = ExternalIdSet(),
     originalTitle: String = "",
     releaseYear: String = "",
+    alternateTitles: List<String> = emptyList(),
     onExit: () -> Unit
 ) {
     val context = LocalContext.current
@@ -214,7 +215,8 @@ fun PlayerScreen(
             seasonEpisodes = seasonEpisodes,
             externalIds = externalIds,
             originalTitle = originalTitle,
-            releaseYear = releaseYear
+            releaseYear = releaseYear,
+            alternateTitles = alternateTitles
         )
     }
 
@@ -1006,7 +1008,7 @@ fun PlayerScreen(
                             }
                             item(key = "hdr_moviebox_langs") {
                                 Text(
-                                    text = "MovieBox Language / Dub Versions",
+                                    text = "Audio / Dub Versions",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.primary,
                                     modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp)
