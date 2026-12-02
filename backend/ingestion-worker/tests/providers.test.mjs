@@ -101,6 +101,29 @@ test('Nyaa provider advertises and returns dub when requested', async () => {
   assert.ok(queries.some((url) => /dual[ +]audio/i.test(decodeURIComponent(url.replace(/\+/g, ' ')))));
 });
 
+test('Nyaa prefers the absolute episode over a seasonless relative match', async () => {
+  const xml = nyalaRss([
+    { id: 21, title: '[SubsPlease] One Piece - 07 (1080p)', hash: 'e'.repeat(40) },
+    { id: 22, title: '[SubsPlease] One Piece - 1162 (1080p)', hash: 'f'.repeat(40) }
+  ]);
+  const numbering = {
+    episodeCandidates: async () => [1162, 7, 1161, 1163],
+    absoluteEpisode: async () => 1162
+  };
+  const provider = new NyaaProvider({
+    enabled: true,
+    torrentBridgeBaseUrl: 'http://bridge:8098',
+    torrentBridgeToken: TOKEN,
+    numbering,
+    fetchImpl: async () => ({ ok: true, text: async () => xml })
+  });
+
+  const match = await provider.matchMedia({ title: 'One Piece', mediaType: 'ANIME', tmdbId: '37854' });
+  const result = await provider.resolveSources({ externalId: match.externalId, season: 23, episode: 7, audioPreference: 'sub' });
+  assert.equal(result.status, 'AVAILABLE');
+  assert.match(decodeURIComponent(result.sources[0].uri), /[?&]episode=1162(&|$)/);
+});
+
 test('AnimePahe parses #pickDownload options and prefers the requested audio', async () => {
   const provider = new AnimePaheProvider({
     enabled: true,

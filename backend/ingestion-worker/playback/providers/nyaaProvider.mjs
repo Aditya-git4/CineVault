@@ -233,7 +233,16 @@ export class NyaaProvider {
     return collected;
   }
 
-  rankForCandidates(releases, { titles, season, numbers, audioPreference }) {
+  rankForCandidates(releases, { titles, season, numbers, audioPreference, absoluteNumber = 0, relativeNumber = 0 }) {
+    const absolute = Number(absoluteNumber) || 0;
+    const relative = Number(relativeNumber) || 0;
+    // For long-runners the index uses one continuous episode number (1162),
+    // while the app says S23E07. If a seasonless release matches only the
+    // relative number ("One Piece - 07"), it is almost certainly an early
+    // episode, so push it below every absolute match. Releases that name the
+    // season explicitly ("S23E07") keep their full score.
+    const longRunner = absolute > 0 && relative > 0 && absolute !== relative;
+
     const merged = new Map();
     for (const number of numbers) {
       const ranked = rankReleases(releases, {
@@ -248,9 +257,13 @@ export class NyaaProvider {
         const key = entry.release.infoHash || entry.release.guid || entry.release.title;
         const seeders = Number(entry.release.seeders) || 0;
         if (seeders < this.minSeeders) continue;
-        const total = entry.score
+        const seasonlessRelative = longRunner
+          && number === relative
+          && !(Number(entry.release.parsed?.season) > 0);
+        let total = entry.score
           + Math.min(seeders, 200) / 10
           + (entry.release.trusted ? 3 : 0);
+        if (seasonlessRelative) total -= 25;
         const existing = merged.get(key);
         if (!existing || total > existing.score) {
           merged.set(key, { ...entry, matchedEpisode: number, score: total });
@@ -335,11 +348,17 @@ export class NyaaProvider {
       };
     }
 
+    const absolute = this.numbering
+      ? await this.numbering.absoluteEpisode({ tmdbId: query.tmdbId, season, episode })
+      : null;
+
     const ranked = this.rankForCandidates(releases, {
       titles: query.titles,
       season: Number(season) || 0,
       numbers: wanted,
-      audioPreference: requested
+      audioPreference: requested,
+      absoluteNumber: absolute,
+      relativeNumber: Number(episode) || 0
     });
 
     const hasDub = ranked.some((entry) => entry.release.parsed?.audioKind === 'dub' || entry.release.parsed?.audioKind === 'multi');

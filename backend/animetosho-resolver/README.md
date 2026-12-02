@@ -26,6 +26,35 @@ All endpoints require `X-Internal-Token` matching
   → `{ directUrl, mimeType, sizeBytes, headers }`.
 - `GET /api/animetosho/fetch?url=...` — optional streaming proxy (SSRF-filtered).
 
+### Generic web pipeline
+
+The same browser and `curl_cffi` machinery also serves other DDL providers, so
+they share one container instead of running a Chromium each:
+
+- `POST /api/web/health` — browser/HTTP-client readiness (same shape as the
+  AnimeTosho health check).
+- `POST /api/web/http` — `{ url, referer?, warmMs?, maxChars? }` → fetches a URL
+  from inside a warmed-up page context and returns
+  `{ status, finalUrl, contentType, text }`. Used for JSON APIs and HTML episode
+  pages that reject plain datacenter HTTP clients.
+- `POST /api/web/resolve` — `{ url, referer?, clickDownload?, waitMs? }` opens a
+  page, clicks the download/continue control, and returns the first verified
+  direct MP4 **or** `#EXTM3U` HLS playlist
+  (`{ directUrl, mimeType, kind, headers, sizeBytes }`).
+- `GET /api/web/fetch?url=...&referer=...` — range-capable streaming proxy that
+  forwards the media bytes to the player.
+
+Cloudflare clearance cookies are cached per origin for 30 minutes so a
+challenge solved on the search request is reused by episode and play-page
+requests.
+
+> **AnimePahe status (Dec 2026):** the provider code is present but disabled.
+> Every live AnimePahe domain returns a Cloudflare managed challenge that the
+> resolver cannot pass from a datacenter IP (`animepahe.pw`/`.com`), and
+> `animepahe.ng`/`.ch` are unrelated WordPress SEO mirrors. Enable only after
+> verifying a reachable official domain with
+> `curl -H 'Accept: application/json' 'https://<domain>/api?m=search&q=frieren'`.
+
 ## Configuration
 
 | Variable | Default | Purpose |
