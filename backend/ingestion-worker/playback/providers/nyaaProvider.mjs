@@ -197,7 +197,7 @@ export class NyaaProvider {
     return items;
   }
 
-  async collectReleases(titles, numbers) {
+  async collectReleases(titles, numbers, audioPreference = 'sub') {
     const queries = [];
     for (const title of titles.slice(0, 2)) {
       for (const number of numbers.slice(0, 2)) {
@@ -207,10 +207,19 @@ export class NyaaProvider {
       }
     }
 
+    // Dub releases are tagged "English Dub" or "Dual Audio" in the release
+    // title, but the default search query would never surface them. Add a
+    // couple of targeted queries when the user asked for dub.
+    if (String(audioPreference || '').toLowerCase() === 'dub' && titles[0]) {
+      const primary = episodeVariants(numbers[0]).slice(0, 2);
+      for (const variant of primary) queries.push(`${titles[0]} ${variant} dub`);
+      queries.push(`${titles[0]} dual audio`);
+    }
+
     const collected = [];
     const seen = new Set();
     const results = await Promise.allSettled(
-      dedupeStrings(queries).slice(0, 6).map((query) => this.fetchItems(query))
+      dedupeStrings(queries).slice(0, 8).map((query) => this.fetchItems(query))
     );
     for (const result of results) {
       if (result.status !== 'fulfilled') continue;
@@ -309,7 +318,7 @@ export class NyaaProvider {
 
     let releases = [];
     try {
-      releases = await this.collectReleases(query.titles, wanted);
+      releases = await this.collectReleases(query.titles, wanted, requested);
     } catch (err) {
       return {
         status: PLAYBACK_STATUS.PROVIDER_UNAVAILABLE,

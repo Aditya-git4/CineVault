@@ -81,17 +81,24 @@ test('Nyaa provider advertises and returns dub when requested', async () => {
   const xml = nyalaRss([
     { id: 12, title: '[Yameii] Frieren - 05 [English Dub] [1080p]', hash: 'd'.repeat(40) }
   ]);
+  const queries = [];
   const provider = new NyaaProvider({
     enabled: true,
     torrentBridgeBaseUrl: 'http://bridge:8098',
     torrentBridgeToken: TOKEN,
-    fetchImpl: async () => ({ ok: true, text: async () => xml })
+    fetchImpl: async (url) => {
+      queries.push(String(url));
+      return { ok: true, text: async () => xml };
+    }
   });
   const match = await provider.matchMedia({ title: 'Frieren', mediaType: 'ANIME' });
   const result = await provider.resolveSources({ externalId: match.externalId, season: 1, episode: 5, audioPreference: 'dub' });
   assert.equal(result.status, 'AVAILABLE');
   assert.equal(result.sources[0].audioKind, 'dub');
   assert.equal(result.activeLanguageId, 'dub');
+  // A dub preference must also search dub-tagged releases, not only rank them.
+  assert.ok(queries.some((url) => /q=[^&]*dub/i.test(decodeURIComponent(url))), 'expected a dub-specific Nyaa query');
+  assert.ok(queries.some((url) => /dual[ +]audio/i.test(decodeURIComponent(url.replace(/\+/g, ' ')))));
 });
 
 test('AnimePahe parses #pickDownload options and prefers the requested audio', async () => {
