@@ -133,7 +133,6 @@ class PlayerViewModel(
 
     // Next-episode prefetch: track last prefetched key to avoid duplicate fetches
     private var lastPrefetchedKey: BundleCacheKey? = null
-    private val prefetchThresholdMs = 90_000L // Prefetch when ~90 seconds remaining
 
     fun loadStream(
         canonicalMediaId: String,
@@ -197,7 +196,7 @@ class PlayerViewModel(
                     activePlaybackUrl = sampleSource.url,
                     activeMimeType = StreamFormat.HLS.mimeType,
                     activeHeaders = emptyMap(),
-                    playbackSpeed = cfg.pferredSpeed,
+                    playbackSpeed = cfg.preferredSpeed,
                     routingMode = StreamRoutingMode.DIRECT,
                     isAuthenticated = !currentUserId.isNullOrBlank(),
                     activeProviderLabel = "Diagnostic Sample",
@@ -280,10 +279,6 @@ class PlayerViewModel(
                 )
                 val cachedEntry = bundleCache[cacheKey]
                 if (cachedEntry != null && (System.currentTimeMillis() - cachedEntry.cachedAt) < bundleCacheTtlMs) {
-                    val cachedOutcome = MovieBoxPlaybackProvider.StreamResolutionOutcome(
-                        state = PlaybackAvailabilityState.AVAILABLE,
-                        bundle = cachedEntry.bundle
-                    )
                     // Use cached bundle for immediate playback
                     val bundle = cachedEntry.bundle
                     val playable = bundle.playableSources.orEmpty()
@@ -374,7 +369,6 @@ class PlayerViewModel(
 
                 // Next-episode prefetch once we are playing (approx. 90s in)
                 maybePrefetchNextEpisode()
-            } catch (ce: CancellationException) {
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Exception) {
@@ -504,7 +498,7 @@ class PlayerViewModel(
 
     private fun maybePrefetchNextEpisode() {
         val state = _uiState.value
-        if (!state.isEpisodic || state.durationMs <= 0L) return
+        if (!state.isEpisodic) return
         val nextEpNum = state.episodeNumber + 1
         if (!state.hasNextEpisode) return
         val nextKey = BundleCacheKey(
