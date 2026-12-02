@@ -208,7 +208,13 @@ function getOrAddTorrent(magnet) {
     destroySession(oldestHash, oldest);
   }
 
-  const session = { magnet, torrent: client.add(magnet), lastAccess: Date.now() };
+  const session = {
+    magnet,
+    // `path` is a per-torrent option in WebTorrent; passing it to the client
+    // constructor is ignored and the torrent falls back to os.tmpdir().
+    torrent: client.add(magnet, { path: DOWNLOAD_DIR }),
+    lastAccess: Date.now()
+  };
   // Keep a permanent error listener: after `ready` the metadata listener is
   // removed, and an unhandled torrent 'error' would otherwise crash the process.
   // A failed torrent is also evicted so the next request retries cleanly

@@ -310,6 +310,8 @@ services:
       - TORRENT_IDLE_TTL_SECONDS=${TORRENT_IDLE_TTL_SECONDS:-600}
       - TORRENT_METADATA_TIMEOUT_MS=${TORRENT_METADATA_TIMEOUT_MS:-60000}
       - TORRENT_MAX_ACTIVE=${TORRENT_MAX_ACTIVE:-2}
+      # Keep any library temp files on the tmpfs, never the container layer.
+      - TMPDIR=/data
     volumes:
       - type: tmpfs
         target: /data
