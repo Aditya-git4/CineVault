@@ -268,12 +268,16 @@ services:
       - ANIMETOSHO_RESOLVER_SETTLE_MS=${ANIMETOSHO_RESOLVER_SETTLE_MS:-6000}
       - ANIMETOSHO_RESOLVER_MAX_CONCURRENCY=${ANIMETOSHO_RESOLVER_MAX_CONCURRENCY:-2}
       - ANIMETOSHO_RESOLVER_CACHE_SECONDS=${ANIMETOSHO_RESOLVER_CACHE_SECONDS:-600}
+      # Compose serialises a numeric tmpfs `mode` as a decimal integer, so
+      # `mode: 1777` actually becomes octal 3361 (`d-wxrwS--t`) and Chromium's
+      # mkdtemp fails with EACCES. Keep the writable TMPDIR inside the image's
+      # home directory and let tmpfs use its 1777 default.
+      - TMPDIR=/home/resolver
     volumes:
       - type: tmpfs
         target: /tmp
         tmpfs:
           size: 1024m
-          mode: 1777
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8097/"]
       interval: 30s
@@ -308,7 +312,6 @@ services:
         target: /data
         tmpfs:
           size: 1024m
-          mode: 1777
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8098/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 30s
