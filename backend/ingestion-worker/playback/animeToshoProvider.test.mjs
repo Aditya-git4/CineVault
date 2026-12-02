@@ -123,6 +123,35 @@ test('AnimeToshoProvider stays disabled by default', () => {
   assert.equal(provider.isConfigured, false);
 });
 
+test('AnimeToshoProvider health check sends the internal token', async () => {
+  let seenToken = null;
+  const mock = await startServer((req, res) => {
+    const url = new URL(req.url, 'http://localhost');
+    if (url.pathname === '/api/animetosho/health') {
+      seenToken = req.headers['x-internal-token'] || null;
+      if (seenToken !== TOKEN) return json(res, 401, { error: 'invalid internal token' });
+      return json(res, 200, { status: 'healthy', ready: true, browser: true });
+    }
+    return json(res, 404, { error: 'not found' });
+  });
+
+  try {
+    const provider = new AnimeToshoProvider({
+      feedBaseUrl: mock.url,
+      resolverBaseUrl: mock.url,
+      resolverToken: TOKEN,
+      enabled: true,
+      timeoutMs: 5000
+    });
+    const health = await provider.checkHealth();
+    assert.equal(seenToken, TOKEN);
+    assert.equal(health.healthy, true);
+    assert.equal(health.browser, true);
+  } finally {
+    await closeServer(mock);
+  }
+});
+
 test('AnimeToshoProvider resolves a DDL mirror through the resolver sidecar', async () => {
   const calls = { feed: 0, resolve: 0 };
   const mock = await startServer((req, res) => {

@@ -156,7 +156,10 @@ export class AnimeToshoProvider {
   async getJson(url, timeoutMs = this.timeoutMs) {
     const resp = await fetchWithTimeout(this.fetchImpl, url, {
       method: 'GET',
-      headers: { Accept: 'application/json' }
+      // Authenticate every resolver call, including the health probe. Without
+      // the token the sidecar returns 401 and the provider is marked unhealthy,
+      // which makes the engine skip it during playback (isOptional).
+      headers: this.headers()
     }, timeoutMs);
     const text = await resp.text();
     let data = null;
