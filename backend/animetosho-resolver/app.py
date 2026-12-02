@@ -113,6 +113,54 @@ def cache_put(key: str, value: dict[str, Any]) -> None:
         _cache[key] = (time.time() + CACHE_TTL_SECONDS, value)
 
 
+# GoFile (and some other hosts) bind the direct store URL to the browser's
+# session cookie. The resolve response carries that cookie back to the player,
+# but the player/relay may not forward it, so keep a server-side map keyed by
+# the exact direct URL and fall back to it in the streaming proxy.
+_url_cookies: dict[str, tuple[float, str]] = {}
+_url_cookies_lock = threading.Lock()
+_URL_COOKIE_TTL_SECONDS = 30 * 60
+
+
+def remember_url_cookie(url: str, cookie: str) -> None:
+    if not url or not cookie:
+        return
+    expires = time.time() + _URL_COOKIE_TTL_SECONDS
+    with _url_cookies_lock:
+        _url_cookies[url] = (expires, cookie)
+        if len(_url_cookies) > 500:
+            now = time.time()
+            for key, (exp, _) in list(_url_cookies.items()):
+                if exp <= now:
+                    _url_cookies.pop(key, None)
+
+
+def recall_url_cookie(url: str) -> str:
+    with _url_cookies_lock:
+        hit = _url_cookies.get(url)
+        if not hit:
+            return ""
+        expires, cookie = hit
+        if expires <= time.time():
+            _url_cookies.pop(url, None)
+            return ""
+        return cookie
+
+
+def session_cookie_header(session: Any) -> str:
+    try:
+        cookies = session.context.cookies()
+    except Exception:  # noqa: BLE001 - cookie capture is best-effort
+        return ""
+    parts = []
+    for item in cookies or []:
+        name = str(item.get("name") or "").strip()
+        value = str(item.get("value") or "").strip()
+        if name and value:
+            parts.append(f"{name}={value}")
+    return "; ".join(parts)
+
+
 # --------------------------------------------------------------------------- #
 # SSRF guard
 # --------------------------------------------------------------------------- #
@@ -497,11 +545,16 @@ def resolve(
 
     if not _browser_semaphore.acquire(timeout=30):
         raise HTTPException(503, "resolver is busy; try again shortly")
+    cookie = ""
     try:
         with sync_playwright() as playwright:
             session = BrowserSession(playwright)
             try:
                 result = _resolve_with_browser(session, host, target)
+                if result and result.get("directUrl"):
+                    cookie = session_cookie_header(session)
+                    if cookie:
+                        result["headers"] = {**(result.get("headers") or {}), "Cookie": cookie}
             finally:
                 session.close()
     except HTTPException:
@@ -527,6 +580,7 @@ def resolve(
     }
     if not payload["mirror"]:
         cache_put(cache_key, payload)
+    remember_url_cookie(payload["directUrl"], cookie)
     return JSONResponse(payload)
 
 
@@ -562,6 +616,8 @@ def fetch(
         headers["Range"] = request.headers["range"]
     if referer:
         headers["Referer"] = referer
+    if not cookie:
+        cookie = recall_url_cookie(target)
     if cookie:
         headers["Cookie"] = cookie
 
@@ -583,6 +639,17 @@ def fetch(
         except Exception:  # noqa: BLE001
             pass
         raise HTTPException(502, f"upstream rejected the request with HTTP {upstream.status_code}")
+
+    # A stale/expired DDL URL often answers 200 with an HTML interstitial.
+    # Never stream that to ExoPlayer; surface a 502 so the provider can fall
+    # back to another mirror or the torrent bridge.
+    upstream_type = str(upstream.headers.get("content-type") or "").lower()
+    if upstream_type.startswith("text/html") and _looks_like_video(target):
+        try:
+            upstream.close()
+        except Exception:  # noqa: BLE001
+            pass
+        raise HTTPException(502, "upstream returned an HTML page instead of media")
 
     response_headers = {}
     for name in _FETCH_FORWARD_HEADERS:
