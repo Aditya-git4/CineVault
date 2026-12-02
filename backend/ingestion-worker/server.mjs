@@ -9,6 +9,9 @@ import { AniFlowProvider } from './playback/providers/aniFlowProvider.mjs';
 import { HiAnimeProvider } from './playback/providers/hiAnimeProvider.mjs';
 import { AniWorldProvider } from './playback/providers/aniWorldProvider.mjs';
 import { AnimeToshoProvider } from './playback/providers/animeToshoProvider.mjs';
+import { AnimePaheProvider } from './playback/providers/animePaheProvider.mjs';
+import { NyaaProvider } from './playback/providers/nyaaProvider.mjs';
+import { EpisodeNumbering } from './playback/episodeNumbering.mjs';
 import { TuiProvider } from './playback/providers/tuiProvider.mjs';
 import { JellyfinProvider } from './playback/providers/jellyfinProvider.mjs';
 import { MetadataEnrichmentProvider } from './playback/providers/metadataEnrichmentProvider.mjs';
@@ -280,6 +283,15 @@ export async function createCineVaultBackend(options = {}) {
   }
   const idMatcher = options.idMatcher || new MediaIdMatcher(fb.db);
 
+  // Translates TMDB season/episode ("S23E07") into the absolute episode numbers
+  // that release indexes use ("1163"). Inert until TMDB credentials exist.
+  const episodeNumbering = new EpisodeNumbering({
+    apiKey: env.TMDB_API_KEY || '',
+    readToken: env.TMDB_READ_TOKEN || '',
+    timeoutMs: Number(env.EPISODE_NUMBERING_TIMEOUT_MS || 8000),
+    fetchImpl: options.fetchImpl
+  });
+
   const providers = options.providers || [
     new MovieBoxProvider({
       baseUrl: env.MOVIEBOX_BASE_URL || '',
@@ -320,6 +332,33 @@ export async function createCineVaultBackend(options = {}) {
       feedTimeoutMs: Number(env.ANIMETOSHO_FEED_TIMEOUT_MS || 12000),
       maxCandidates: Number(env.ANIMETOSHO_MAX_CANDIDATES || 3),
       ddlRaceMs: Number(env.ANIMETOSHO_DDL_RACE_MS || 12000),
+      fetchImpl: options.fetchImpl
+    }),
+    new AnimePaheProvider({
+      baseUrl: env.ANIMEPAHE_BASE_URL || 'https://animepahe.ng',
+      resolverBaseUrl: env.ANIMETOSHO_RESOLVER_BASE_URL || '',
+      resolverToken: env.ANIMETOSHO_RESOLVER_INTERNAL_TOKEN || '',
+      // On by default when the shared resolver exists; opt out with
+      // ANIMEPAHE_ENABLED=false. Without a resolver the provider stays inert.
+      enabled: String(env.ANIMEPAHE_ENABLED ?? 'true').toLowerCase() !== 'false',
+      timeoutMs: Number(env.ANIMEPAHE_TIMEOUT_MS || 40000),
+      searchTimeoutMs: Number(env.ANIMEPAHE_SEARCH_TIMEOUT_MS || 15000),
+      maxCandidates: Number(env.ANIMEPAHE_MAX_CANDIDATES || 2),
+      numbering: episodeNumbering,
+      fetchImpl: options.fetchImpl
+    }),
+    new NyaaProvider({
+      baseUrl: env.NYAA_BASE_URL || 'https://nyaa.si',
+      torrentBridgeBaseUrl: env.TORRENT_BRIDGE_BASE_URL || '',
+      torrentBridgeToken: env.TORRENT_BRIDGE_INTERNAL_TOKEN || '',
+      // Torrent fallback: on by default when the bridge exists, opt out with
+      // NYAA_ENABLED=false. It is ranked after the DDL providers by the engine.
+      enabled: String(env.NYAA_ENABLED ?? 'true').toLowerCase() !== 'false',
+      timeoutMs: Number(env.NYAA_TIMEOUT_MS || 15000),
+      feedTimeoutMs: Number(env.NYAA_FEED_TIMEOUT_MS || 9000),
+      maxCandidates: Number(env.NYAA_MAX_CANDIDATES || 2),
+      minSeeders: Number(env.NYAA_MIN_SEEDERS || 1),
+      numbering: episodeNumbering,
       fetchImpl: options.fetchImpl
     }),
     new TuiProvider({

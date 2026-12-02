@@ -281,13 +281,13 @@ class BrowserSession:
         except Exception:  # noqa: BLE001
             pass
 
-    def settle(self, page, timeout_ms: int | None = None) -> None:
+    def settle(self, page, timeout_ms: int | None = None, wait_ms: int | None = None) -> None:
         try:
             page.wait_for_load_state("domcontentloaded", timeout=timeout_ms or NAV_TIMEOUT_MS)
         except PlaywrightTimeoutError:
             pass
         # Give client-side challenges and SPA hydration time to complete.
-        page.wait_for_timeout(min(SETTLE_MS, 15000))
+        page.wait_for_timeout(min(wait_ms if wait_ms is not None else SETTLE_MS, 15000))
 
     def collect_page_candidates(self, page) -> list[str]:
         urls: list[str] = []
@@ -333,6 +333,10 @@ class BrowserSession:
             "button:has-text('download')",
             "[data-action='download']",
             ".download-button",
+            # Streaming hosts (kwik) gate the file behind a "Continue" button.
+            "#btnSubmit",
+            "button:has-text('Continue')",
+            "a:has-text('Continue')",
         ]
         for selector in selectors:
             try:
@@ -350,7 +354,7 @@ class BrowserSession:
 # --------------------------------------------------------------------------- #
 
 
-def _probe_media(session: BrowserSession, url: str) -> dict[str, Any] | None:
+def _probe_media(session: BrowserSession, url: str, referer: str = "https://animetosho.org/") -> dict[str, Any] | None:
     """Verify a candidate URL actually serves media before returning it.
 
     Captured URLs can include ad banners or interstitials (for example an
@@ -363,7 +367,7 @@ def _probe_media(session: BrowserSession, url: str) -> dict[str, Any] | None:
     headers = {
         "Accept": "*/*",
         "Range": "bytes=0-2047",
-        "Referer": "https://animetosho.org/",
+        "Referer": referer or "https://animetosho.org/",
     }
     cookie = session_cookie_header(session)
     if cookie:
@@ -410,7 +414,7 @@ def _probe_media(session: BrowserSession, url: str) -> dict[str, Any] | None:
             pass
 
 
-def _first_captured(session: BrowserSession, page) -> dict[str, Any] | None:
+def _first_captured(session: BrowserSession, page, referer: str = "https://animetosho.org/") -> dict[str, Any] | None:
     ordered: list[dict[str, Any]] = []
     if session.captured:
         ordered = sorted(
@@ -424,16 +428,98 @@ def _first_captured(session: BrowserSession, page) -> dict[str, Any] | None:
         if not url or url in seen:
             continue
         seen.add(url)
-        probed = _probe_media(session, url)
+        probed = _probe_media(session, url, referer=referer)
         if probed:
             return probed
     for url in session.collect_page_candidates(page):
         if not url or url in seen:
             continue
         seen.add(url)
-        probed = _probe_media(session, url)
+        probed = _probe_media(session, url, referer=referer)
         if probed:
             return probed
+    return None
+
+
+def _looks_like_playlist(url: str, mime: str = "") -> bool:
+    lower = (url or "").split("?")[0].lower()
+    if lower.endswith(".m3u8"):
+        return True
+    return "mpegurl" in (mime or "").lower()
+
+
+def _probe_playlist(session: BrowserSession, url: str, referer: str = "") -> dict[str, Any] | None:
+    """Accept an HLS master playlist only when it really starts with #EXTM3U."""
+    if cffi_requests is None or not _is_http(url):
+        return None
+    headers = {"Accept": "application/vnd.apple.mpegurl, application/x-mpegurl, */*"}
+    if referer:
+        headers["Referer"] = referer
+    cookie = session_cookie_header(session)
+    if cookie:
+        headers["Cookie"] = cookie
+    try:
+        resp = cffi_requests.get(
+            url,
+            headers=headers,
+            stream=True,
+            timeout=20,
+            impersonate="chrome",
+            allow_redirects=True,
+        )
+    except Exception:  # noqa: BLE001 - a failed probe is just a rejected candidate
+        return None
+    try:
+        if resp.status_code not in (200, 206):
+            return None
+        head = b""
+        for chunk in resp.iter_content(2048):
+            head += chunk
+            if len(head) >= 2048:
+                break
+        text = head.decode("utf-8", "ignore")
+        if "#EXTM3U" not in text:
+            return None
+        return {
+            "directUrl": str(resp.url or url),
+            "mimeType": "application/vnd.apple.mpegurl",
+            "sizeBytes": 0,
+            "kind": "hls",
+        }
+    finally:
+        try:
+            resp.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _first_media(session: BrowserSession, page, referer: str = "") -> dict[str, Any] | None:
+    """Prefer a real HLS playlist, then fall back to a direct video file.
+
+    AnimePahe/kwik serves MP4, Kickassanime serves HLS; supporting both keeps a
+    single resolver endpoint useful for every streaming host.
+    """
+    seen: set[str] = set()
+    for item in session.captured:
+        url = str(item.get("url") or "")
+        if not url or url in seen or not _looks_like_playlist(url, str(item.get("mimeType") or "")):
+            continue
+        seen.add(url)
+        probed = _probe_playlist(session, url, referer=referer)
+        if probed:
+            return probed
+
+    for url in session.collect_page_candidates(page):
+        if not url or url in seen or not _looks_like_playlist(url):
+            continue
+        seen.add(url)
+        probed = _probe_playlist(session, url, referer=referer)
+        if probed:
+            return probed
+
+    file_result = _first_captured(session, page, referer=referer or "https://animetosho.org/")
+    if file_result:
+        return {**file_result, "kind": "file"}
     return None
 
 
@@ -719,6 +805,313 @@ def fetch(
     # A stale/expired DDL URL often answers 200 with an HTML interstitial.
     # Never stream that to ExoPlayer; surface a 502 so the provider can fall
     # back to another mirror or the torrent bridge.
+    upstream_type = str(upstream.headers.get("content-type") or "").lower()
+    if upstream_type.startswith("text/html") and _looks_like_video(target):
+        try:
+            upstream.close()
+        except Exception:  # noqa: BLE001
+            pass
+        raise HTTPException(502, "upstream returned an HTML page instead of media")
+
+    response_headers = {}
+    for name in _FETCH_FORWARD_HEADERS:
+        value = upstream.headers.get(name)
+        if value:
+            response_headers[name] = value
+    response_headers["X-Upstream-Url"] = str(getattr(upstream, "url", "") or target)
+
+    def iterator():
+        try:
+            for chunk in upstream.iter_content(65536):
+                if chunk:
+                    yield chunk
+        finally:
+            try:
+                upstream.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    return StreamingResponse(iterator(), status_code=upstream.status_code, headers=response_headers)
+
+
+# --------------------------------------------------------------------------- #
+# Generic web pipeline (AnimePahe / Kickassanime)
+#
+# These endpoints reuse the same browser + curl_cffi machinery but keep a small
+# cookie cache so a Cloudflare clearance obtained on one call (search) is reused
+# by the next (episode list / play page) without a full challenge per request.
+# --------------------------------------------------------------------------- #
+
+_WEB_COOKIE_TTL_SECONDS = 30 * 60
+_web_cookies: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+_web_cookies_lock = threading.Lock()
+
+
+def _origin_key(url: str) -> str:
+    parsed = urlparse(url or "")
+    return f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else ""
+
+
+def _restore_web_cookies(session: BrowserSession, key: str) -> None:
+    if not key:
+        return
+    with _web_cookies_lock:
+        entry = _web_cookies.get(key)
+        if not entry:
+            return
+        saved_at, cookies = entry
+        if time.time() - saved_at > _WEB_COOKIE_TTL_SECONDS:
+            _web_cookies.pop(key, None)
+            return
+    try:
+        session.context.add_cookies(cookies)
+    except Exception:  # noqa: BLE001 - restored cookies are best-effort
+        pass
+
+
+def _save_web_cookies(session: BrowserSession, key: str) -> None:
+    if not key:
+        return
+    try:
+        cookies = session.context.cookies()
+    except Exception:  # noqa: BLE001
+        return
+    if not cookies:
+        return
+    with _web_cookies_lock:
+        _web_cookies[key] = (time.time(), cookies)
+
+
+@app.post("/api/web/health")
+def web_health(_: None = Depends(require_token)) -> dict[str, Any]:
+    browser_ready = sync_playwright is not None
+    return {
+        "status": "healthy" if browser_ready else "unhealthy",
+        "ready": browser_ready,
+        "browser": browser_ready,
+        "httpClient": cffi_requests is not None,
+        "headless": BROWSER_HEADLESS,
+        "maxConcurrency": MAX_CONCURRENCY,
+        "error": None if browser_ready else "patchright is not installed",
+    }
+
+
+@app.post("/api/web/http")
+def web_http(
+    body: dict[str, Any],
+    _: None = Depends(require_token),
+) -> JSONResponse:
+    """Fetch a URL *through a warmed-up browser context* and return its body.
+
+    AnimePahe exposes JSON endpoints (`/api?m=search`, `/api?m=release`) and an
+    HTML play page, all behind Cloudflare. A plain HTTP client gets a challenge
+    page, so the request is issued from the page context after visiting the
+    site (same-origin, credentials included). Returns text, never parsed data,
+    so the provider can decide how to interpret it.
+    """
+    url = validated_target(str(body.get("url") or "").strip())
+    referer = str(body.get("referer") or "").strip()
+    if referer:
+        referer = validated_target(referer)
+    warm_ms = max(0, min(int(body.get("warmMs") or 1500), 15000))
+    max_chars = max(1024, min(int(body.get("maxChars") or 600000), 2_000_000))
+
+    if sync_playwright is None:
+        raise HTTPException(503, "patchright is not installed")
+    if not _browser_semaphore.acquire(timeout=30):
+        raise HTTPException(503, "resolver is busy; try again shortly")
+
+    result: dict[str, Any] = {"status": 0, "finalUrl": url, "contentType": "", "text": ""}
+    try:
+        with sync_playwright() as playwright:
+            session = BrowserSession(playwright)
+            page = session.new_page()
+            try:
+                origin = _origin_key(referer or url)
+                _restore_web_cookies(session, origin)
+                if referer:
+                    try:
+                        page.goto(referer, wait_until="domcontentloaded", timeout=NAV_TIMEOUT_MS)
+                        session.settle(page, wait_ms=warm_ms)
+                    except Exception:  # noqa: BLE001 - warm-up is best-effort
+                        pass
+                try:
+                    fetched = page.evaluate(
+                        """async (target) => {
+                            const resp = await fetch(target, { credentials: 'include' });
+                            const text = await resp.text();
+                            return {
+                                status: resp.status,
+                                text,
+                                contentType: resp.headers.get('content-type') || ''
+                            };
+                        }""",
+                        url,
+                    )
+                    if isinstance(fetched, dict) and fetched.get("text"):
+                        result = {
+                            "status": int(fetched.get("status") or 0),
+                            "finalUrl": url,
+                            "contentType": str(fetched.get("contentType") or ""),
+                            "text": str(fetched.get("text") or "")[:max_chars],
+                        }
+                except Exception:  # noqa: BLE001 - fall back to navigation
+                    pass
+
+                if not result["text"]:
+                    page.goto(url, wait_until="domcontentloaded", timeout=NAV_TIMEOUT_MS)
+                    session.settle(page, wait_ms=800)
+                    text = page.evaluate("() => (document.body ? document.body.innerText : '')")
+                    result = {
+                        "status": 200,
+                        "finalUrl": str(page.url or url),
+                        "contentType": "",
+                        "text": str(text or "")[:max_chars],
+                    }
+                _save_web_cookies(session, origin)
+            finally:
+                try:
+                    page.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                session.close()
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001 - never crash the process
+        raise HTTPException(502, f"web fetch failed: {type(exc).__name__}: {exc}")
+    finally:
+        _browser_semaphore.release()
+
+    return JSONResponse(result)
+
+
+@app.post("/api/web/resolve")
+def web_resolve(
+    body: dict[str, Any],
+    _: None = Depends(require_token),
+) -> JSONResponse:
+    """Open an arbitrary page and return the first direct MP4 or HLS playlist."""
+    url = validated_target(str(body.get("url") or "").strip())
+    referer = str(body.get("referer") or "").strip()
+    if referer:
+        referer = validated_target(referer)
+
+    cache_key = f"web:{url}"
+    cached = cache_get(cache_key)
+    if cached:
+        return JSONResponse(cached)
+
+    if sync_playwright is None:
+        raise HTTPException(503, "patchright is not installed")
+    if not _browser_semaphore.acquire(timeout=30):
+        raise HTTPException(503, "resolver is busy; try again shortly")
+
+    result: dict[str, Any] = {}
+    cookie = ""
+    try:
+        with sync_playwright() as playwright:
+            session = BrowserSession(playwright)
+            page = session.new_page()
+            try:
+                origin = _origin_key(referer or url)
+                _restore_web_cookies(session, origin)
+                goto_kwargs: dict[str, Any] = {
+                    "wait_until": "domcontentloaded",
+                    "timeout": NAV_TIMEOUT_MS,
+                }
+                if referer:
+                    goto_kwargs["referer"] = referer
+                page.goto(url, **goto_kwargs)
+                session.settle(page, wait_ms=int(body.get("settleMs") or 2500))
+                if bool(body.get("clickDownload", True)):
+                    session.click_download(page)
+                    page.wait_for_timeout(min(int(body.get("waitMs") or 6000), 15000))
+                result = _first_media(
+                    session,
+                    page,
+                    referer=str(page.url or referer or url),
+                ) or {}
+                _save_web_cookies(session, origin)
+                cookie = session_cookie_header(session)
+            finally:
+                try:
+                    page.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                session.close()
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001 - never crash the process
+        raise HTTPException(502, f"web resolve failed: {type(exc).__name__}: {exc}")
+    finally:
+        _browser_semaphore.release()
+
+    if not result or not result.get("directUrl"):
+        raise HTTPException(502, "web page did not expose a direct media URL")
+
+    payload = {
+        "directUrl": result["directUrl"],
+        "mimeType": result.get("mimeType") or "",
+        "sizeBytes": int(result.get("sizeBytes") or 0),
+        "kind": result.get("kind") or "file",
+        "headers": result.get("headers") or {},
+        "resolvedAt": int(time.time()),
+    }
+    if cookie:
+        payload["headers"] = {**payload["headers"], "Cookie": cookie}
+    cache_put(cache_key, payload)
+    remember_url_cookie(payload["directUrl"], cookie)
+    return JSONResponse(payload)
+
+
+@app.get("/api/web/fetch")
+def web_fetch(
+    request: Request,
+    url: str = Query(""),
+    referer: str = Query(""),
+    origin: str = Query(""),
+    user_agent: str = Query(""),
+    cookie: str = Query(""),
+    _: None = Depends(require_token),
+) -> StreamingResponse:
+    """Range-capable streaming proxy for resolver-extracted media URLs."""
+    if cffi_requests is None:
+        raise HTTPException(503, "curl_cffi is not installed")
+    target = validated_target(url.strip())
+
+    headers = {"Accept": "*/*"}
+    if request.headers.get("range"):
+        headers["Range"] = request.headers["range"]
+    if referer:
+        headers["Referer"] = referer
+    if origin:
+        headers["Origin"] = origin
+    if user_agent:
+        headers["User-Agent"] = user_agent
+    if not cookie:
+        cookie = recall_url_cookie(target)
+    if cookie:
+        headers["Cookie"] = cookie
+
+    try:
+        upstream = cffi_requests.get(
+            target,
+            headers=headers,
+            stream=True,
+            timeout=60,
+            impersonate="chrome",
+            allow_redirects=True,
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(502, f"upstream fetch failed: {type(exc).__name__}: {exc}")
+
+    if upstream.status_code in (401, 403):
+        try:
+            upstream.close()
+        except Exception:  # noqa: BLE001
+            pass
+        raise HTTPException(502, f"upstream rejected the request with HTTP {upstream.status_code}")
+
     upstream_type = str(upstream.headers.get("content-type") or "").lower()
     if upstream_type.startswith("text/html") and _looks_like_video(target):
         try:

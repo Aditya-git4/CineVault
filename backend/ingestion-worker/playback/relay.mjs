@@ -206,10 +206,12 @@ export class PlaybackRelay {
       if (/^aniworld/i.test(id)) route = 'aniworld';
       else if (/^animetosho:/i.test(id) && /torrent/i.test(id)) route = 'torrent';
       else if (/^animetosho:/i.test(id)) route = 'animetosho';
+      else if (/^nyaa:/i.test(id) && /torrent/i.test(id)) route = 'torrent';
+      else if (/^animepahe:/i.test(id) || /^kickassanime:/i.test(id)) route = 'web';
       if (!route) return source;
       // Keep resolver-supplied request headers (Referer/Cookie) for DDL hosts
       // so the player forwards them to the relay, which passes them upstream.
-      const headers = route === 'animetosho' ? (source.headers || {}) : {};
+      const headers = (route === 'animetosho' || route === 'web') ? (source.headers || {}) : {};
       return { ...source, uri: this.signUrl(source.uri, origin, route), headers, relayed: true };
     };
 
@@ -247,6 +249,18 @@ export class PlaybackRelay {
       if (referer) params.set('referer', referer);
       if (cookie) params.set('cookie', cookie);
       upstreamUrl = `${this.resolverBaseUrl}/api/animetosho/fetch?${params.toString()}`;
+    } else if (route === 'web') {
+      if (!this.resolverBaseUrl || !this.resolverToken) {
+        res.writeHead(503, { 'Content-Type': 'application/json', ...corsHeaders });
+        return res.end(JSON.stringify({ error: 'Web relay upstream is not configured.' }));
+      }
+      token = this.resolverToken;
+      const params = new URLSearchParams({ url: target });
+      for (const name of ['referer', 'origin', 'cookie']) {
+        const value = String(req.headers?.[name] || '').trim();
+        if (value) params.set(name, value);
+      }
+      upstreamUrl = `${this.resolverBaseUrl}/api/web/fetch?${params.toString()}`;
     } else {
       if (!this.sidecarBaseUrl) {
         res.writeHead(503, { 'Content-Type': 'application/json', ...corsHeaders });

@@ -84,6 +84,25 @@ export class PlaybackEngine {
     return this.providers.filter((p) => this.isProviderEligible(p, mediaType));
   }
 
+  /**
+   * Skip optional providers once playback is already possible.
+   *
+   * `fillAudioOnly` providers (AnimePahe) only run when no direct source
+   * satisfies the requested audio yet, so they can add a dub or replace a
+   * torrent with DDL. `fallbackOnly` providers (Nyaa) run only when nothing
+   * played at all. Existing providers set neither flag and keep their exact
+   * previous probing behaviour.
+   */
+  shouldSkipProvider(provider, sources, audioPreference) {
+    if (!Array.isArray(sources) || sources.length === 0) return false;
+    if (!audioPreferenceSatisfied(sources, audioPreference)) return false;
+    if (provider.fallbackOnly) return true;
+    if (provider.fillAudioOnly) {
+      return sources.some((source) => !/torrent/i.test(String(source.sourceProviderId || '')));
+    }
+    return false;
+  }
+
   mergeDeduplicatedSources({
     targetList,
     seenUris,
@@ -181,6 +200,8 @@ export class PlaybackEngine {
     const providerStatuses = [];
     const aggregatedSources = [];
     const aggregatedSubtitles = [];
+    // Optional providers read this live view to decide whether they are needed.
+    const collectedSources = aggregatedSources;
     const seenUris = new Set();
     let winningProvider = null;
     let winningMovieBoxId = knownIds.movieboxId || '';
@@ -188,6 +209,7 @@ export class PlaybackEngine {
 
     for (const provider of activeProviders) {
       try {
+        if (this.shouldSkipProvider(provider, collectedSources, audioPreference)) continue;
         const match = await provider.matchMedia(target, knownIds);
         if (!match) {
           providerStatuses.push({
@@ -345,6 +367,8 @@ export class PlaybackEngine {
 
     const allSources = [];
     const allSubtitles = [];
+    // Optional providers read this live view to decide whether they are needed.
+    const collectedSources = allSources;
     const seenUris = new Set();
     const providerStatuses = [];
     let primaryProvider = '';
@@ -352,6 +376,7 @@ export class PlaybackEngine {
 
     for (const provider of activeProviders) {
       try {
+        if (this.shouldSkipProvider(provider, collectedSources, audioPreference)) continue;
         const match = await provider.matchMedia(target, knownIds);
         if (!match) {
           providerStatuses.push({ provider: provider.id, name: provider.displayName, status: PLAYBACK_STATUS.NO_PROVIDER_MATCH });
