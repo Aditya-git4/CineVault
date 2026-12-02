@@ -290,7 +290,9 @@ services:
 
   # Optional torrent fallback bridge (WebTorrent + HTTP range streaming).
   # Used only when an AnimeTosho release has no working DDL mirror. Internal-only
-  # port 8098; runs inside the VPN namespace so peer traffic never leaks.
+  # port 8098. It runs on the normal bridge network, NOT the VPN namespace:
+  # ProtonVPN free-tier exits do not carry P2P traffic (0 peers, no metadata),
+  # while the host network reaches 10+ peers in about a second.
   cinevault-torrent-bridge:
     profiles: ["animetosho"]
     build:
@@ -298,10 +300,10 @@ services:
       dockerfile: Dockerfile
     container_name: cinevault-torrent-bridge
     restart: unless-stopped
-    network_mode: "service:cinevault-aniworld-vpn"
-    depends_on:
-      cinevault-aniworld-vpn:
-        condition: service_healthy
+    networks:
+      cinevault_internal:
+        aliases:
+          - cinevault-torrent-bridge
     environment:
       - TORRENT_BRIDGE_INTERNAL_TOKEN=${TORRENT_BRIDGE_INTERNAL_TOKEN:-}
       - TORRENT_BRIDGE_PORT=8098

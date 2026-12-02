@@ -44,7 +44,7 @@ docker compose -f docker-compose.ec2.yml --profile animetosho up -d --build
 Backend configuration:
 
 ```env
-TORRENT_BRIDGE_BASE_URL=http://cinevault-aniworld-provider:8098
+TORRENT_BRIDGE_BASE_URL=http://cinevault-torrent-bridge:8098
 TORRENT_BRIDGE_INTERNAL_TOKEN=<same secret>
 ```
 
