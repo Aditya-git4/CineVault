@@ -292,39 +292,45 @@ export class AnimeToshoProvider {
 
     const collected = [];
     const seen = new Set();
-    for (const title of titles) {
-      const cacheKey = title.toLowerCase();
-      const cached = this.feedCache.get(cacheKey);
-      let items = [];
-      if (cached && Date.now() - cached.savedAt < this.feedCacheTtlMs) {
-        items = cached.items;
-      } else {
-        try {
-          items = await fetchSearchFeed({
-            query: title,
-            feedBaseUrl: this.feedBaseUrl,
-            timeoutMs: this.feedTimeoutMs,
-            fetchImpl: this.fetchImpl
-          });
-          this.feedCache.set(cacheKey, { items, savedAt: Date.now() });
-          if (this.feedCache.size > this.maxFeedCacheEntries) {
-            const oldest = [...this.feedCache.entries()].sort((a, b) => a[1].savedAt - b[1].savedAt)[0];
-            if (oldest) this.feedCache.delete(oldest[0]);
-          }
-        } catch {
-          items = [];
-        }
-      }
+    const merge = (items) => {
       for (const item of items) {
         const dedupeKey = item.guid || item.link || item.title;
         if (seen.has(dedupeKey)) continue;
         seen.add(dedupeKey);
         collected.push({ ...item, parsed: parseReleaseTitle(item.title) });
       }
-      // The primary title is usually enough; only fan out to alternates when
-      // the feed returned nothing useful.
-      if (collected.length >= 12) break;
+    };
+
+    // Fetch the primary title and its alternates concurrently. Sequentially
+    // waiting on each slow query (up to feedTimeoutMs apiece) was the main
+    // cause of multi-tens-of-seconds availability checks.
+    const fetches = [];
+    for (const title of titles) {
+      const cacheKey = title.toLowerCase();
+      const cached = this.feedCache.get(cacheKey);
+      if (cached && Date.now() - cached.savedAt < this.feedCacheTtlMs) {
+        merge(cached.items);
+        continue;
+      }
+      fetches.push(
+        fetchSearchFeed({
+          query: title,
+          feedBaseUrl: this.feedBaseUrl,
+          timeoutMs: this.feedTimeoutMs,
+          fetchImpl: this.fetchImpl
+        })
+          .then((items) => {
+            this.feedCache.set(cacheKey, { items, savedAt: Date.now() });
+            if (this.feedCache.size > this.maxFeedCacheEntries) {
+              const oldest = [...this.feedCache.entries()].sort((a, b) => a[1].savedAt - b[1].savedAt)[0];
+              if (oldest) this.feedCache.delete(oldest[0]);
+            }
+            merge(items);
+          })
+          .catch(() => {})
+      );
     }
+    if (fetches.length > 0) await Promise.allSettled(fetches);
     return collected;
   }
 
