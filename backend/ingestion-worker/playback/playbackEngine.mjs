@@ -307,6 +307,7 @@ export class PlaybackEngine {
         audioLanguages,
         subtitleLanguages,
         languages: allLanguages,
+        availableLanguages: allLanguages,
         activeLanguageId,
         requestedAudio,
         requestedAudioAvailable: audioPreferenceSatisfied(rankedSources, audioPreference),
@@ -320,8 +321,11 @@ export class PlaybackEngine {
 
     // Determine most accurate non-available status across all probed providers
     const finalStatus = this.pickAggregateFailureStatus(providerStatuses);
-    const firstMsg = providerStatuses.find((p) => p.status === finalStatus)?.message
-      || 'No playable stream is currently available for this title.';
+    const firstMsg = this.aggregateFailureMessage(
+      providerStatuses,
+      finalStatus,
+      'No playable stream is currently available for this title.'
+    );
 
     return {
       mediaId,
@@ -331,6 +335,8 @@ export class PlaybackEngine {
       movieboxSubjectId: winningMovieBoxId,
       sources: [],
       subtitles: [],
+      languages: [],
+      availableLanguages: [],
       providerStatuses,
       message: firstMsg,
       detailHint: providerStatuses.map((p) => `${p.name}: ${p.status}`).join(' • ')
@@ -447,6 +453,7 @@ export class PlaybackEngine {
         streams: rankedSources,
         subtitles: allSubtitles,
         languages: allLanguages,
+        availableLanguages: allLanguages,
         activeLanguageId,
         providerStatuses,
         message: null
@@ -461,9 +468,14 @@ export class PlaybackEngine {
       sources: [],
       subtitles: [],
       languages: [],
+      availableLanguages: [],
       activeLanguageId: '',
       providerStatuses,
-      message: providerStatuses.find((p) => p.status === finalStatus)?.message || 'No stream available.'
+      message: this.aggregateFailureMessage(
+        providerStatuses,
+        finalStatus,
+        'No stream available.'
+      )
     };
   }
 
@@ -497,5 +509,22 @@ export class PlaybackEngine {
     if (statuses.has(PLAYBACK_STATUS.NO_STREAM_FOUND)) return PLAYBACK_STATUS.NO_STREAM_FOUND;
     if (statuses.has(PLAYBACK_STATUS.NO_PROVIDER_MATCH)) return PLAYBACK_STATUS.NO_PROVIDER_MATCH;
     return PLAYBACK_STATUS.PROVIDER_UNAVAILABLE;
+  }
+
+  /**
+   * Surface every provider that failed with the aggregate status instead of
+   * only the first one, so "AnimeTosho found nothing" is never shown when Nyaa
+   * also had a (different) reason for failing.
+   */
+  aggregateFailureMessage(providerStatuses = [], finalStatus = '', fallback = 'No stream available.') {
+    const withMessage = providerStatuses.filter((p) => p && p.message);
+    const matching = withMessage.filter((p) => p.status === finalStatus);
+    const pool = matching.length > 0 ? matching : withMessage;
+    const parts = [];
+    for (const entry of pool) {
+      const text = `${entry.name || entry.provider || 'Provider'}: ${entry.message}`;
+      if (!parts.includes(text)) parts.push(text);
+    }
+    return parts.length > 0 ? parts.join(' | ') : fallback;
   }
 }

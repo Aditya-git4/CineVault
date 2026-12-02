@@ -61,14 +61,6 @@ function dedupeStrings(values = []) {
   return out;
 }
 
-/** Keep only languages backed by a resolved source (multi-audio backs both). */
-function playableLanguages(languages = [], sources = []) {
-  const kinds = new Set((sources || []).map((source) => source.audioKind));
-  if (kinds.has('multi')) return languages;
-  const filtered = (languages || []).filter((language) => kinds.has(language.id));
-  return filtered.length > 0 ? filtered : languages;
-}
-
 // Torrents accept batches, so pick the best-ranked release that has a magnet,
 // preferring the requested audio kind when one exists.
 function pickTorrentCandidate(ranked = [], requestedAudio = 'sub') {
@@ -79,6 +71,14 @@ function pickTorrentCandidate(ranked = [], requestedAudio = 'sub') {
     return kind === requestedAudio || kind === 'multi';
   });
   return preferred || withMagnet[0];
+}
+
+/** Best magnet-backed release for an audio kind (multi-audio covers both). */
+function pickTorrentCandidateForKind(ranked = [], kind = '') {
+  const covers = kind === 'dub' ? ['dub', 'multi'] : kind === 'sub' ? ['sub', 'multi'] : [kind];
+  return (ranked || []).find((candidate) => (
+    candidate.release?.magnet && covers.includes(candidate.release?.parsed?.audioKind)
+  )) || null;
 }
 
 export class AnimeToshoProvider {
@@ -495,31 +495,40 @@ export class AnimeToshoProvider {
       };
     }
 
-    // Advertise the languages that actually exist in the candidate set.
-    const hasDub = languageRanked.some((r) => r.parsed.audioKind === 'dub' || r.parsed.audioKind === 'multi');
-    const hasSub = languageRanked.some((r) => r.parsed.audioKind === 'sub' || r.parsed.audioKind === 'multi');
-    const languages = [];
-    if (hasDub) languages.push({ id: 'dub', label: 'English Dub', languageCode: 'en', isDub: true });
-    if (hasSub) languages.push({ id: 'sub', label: 'Japanese (Sub)', languageCode: 'ja', isDub: false });
     const requested = String(audioPreference || 'sub').toLowerCase() === 'dub' ? 'dub' : 'sub';
-    let activeLanguageId = languages.find((l) => l.id === requested)?.id || languages[0]?.id || '';
 
     const resolveStartedAt = Date.now();
     const resolveBudgetMs = Math.max(15000, Math.min(this.timeoutMs, 40000));
     const ddlRaceMs = Math.max(2000, Math.min(this.ddlRaceMs, resolveBudgetMs));
 
-    // The torrent bridge needs only a magnet, so the fallback can be prepared
-    // up front and start streaming in a few seconds.
-    const torrentCandidate = this.torrentEnabled ? pickTorrentCandidate(ranked, requested) : null;
-    const torrentSource = torrentCandidate
-      ? this.buildTorrentSource(torrentCandidate.release, {
-          season: Number(season) || 0,
-          episode: Number(episode) || 0
-        })
-      : null;
-    const usableTorrentSource = torrentSource && torrentSource.supported && !torrentSource.isDrmProtected
-      ? torrentSource
-      : null;
+    // The torrent bridge needs only a magnet, so fallbacks can be prepared up
+    // front and start streaming in a few seconds. Build one for the requested
+    // audio kind and one for the other kind that exists in the catalogue, so
+    // the player can advertise and switch to it without another search.
+    const torrentCandidates = [];
+    const addTorrentCandidate = (candidate) => {
+      if (!candidate || torrentCandidates.includes(candidate)) return;
+      torrentCandidates.push(candidate);
+    };
+    if (this.torrentEnabled) {
+      addTorrentCandidate(pickTorrentCandidate(ranked, requested));
+      const alternateKind = requested === 'dub' ? 'sub' : 'dub';
+      addTorrentCandidate(pickTorrentCandidateForKind(languageRanked, alternateKind));
+    }
+    const torrentSources = [];
+    const torrentSourceKeys = new Set();
+    for (const candidate of torrentCandidates) {
+      const source = this.buildTorrentSource(candidate.release, {
+        season: Number(season) || 0,
+        episode: Number(episode) || 0
+      });
+      if (!source || !source.supported || source.isDrmProtected) continue;
+      const key = source.streamId || source.uri;
+      if (torrentSourceKeys.has(key)) continue;
+      torrentSourceKeys.add(key);
+      torrentSources.push(source);
+    }
+    const usableTorrentSource = torrentSources[0] || null;
 
     // Resolve DDL mirrors in parallel with a short race window. DDL starts
     // fastest once resolved, but a stuck mirror must never stall playback, so
@@ -552,55 +561,69 @@ export class AnimeToshoProvider {
       ddlPromise.catch(() => {});
     }
 
-    if (ddlSources.length > 0) {
-      // Keep the torrent as a secondary source so a later DDL failure can still
-      // fall back without another availability request.
-      const sources = usableTorrentSource ? [...ddlSources, usableTorrentSource] : [...ddlSources];
-      // The advertised language must reflect what actually resolved, so the UI
-      // never claims "English Dub" while only a sub stream is playable.
-      const resolvedKinds = new Set(sources.map((s) => s.audioKind));
-      const availableLanguages = playableLanguages(languages, sources);
-      if (!resolvedKinds.has(requested) && !resolvedKinds.has('multi')) {
-        const firstKind = sources[0]?.audioKind;
-        if (firstKind === 'dub' || firstKind === 'sub') activeLanguageId = firstKind;
-        else if (availableLanguages.length > 0) activeLanguageId = availableLanguages[0].id;
+    const languageOptionsFor = (sources = []) => {
+      const kinds = new Set();
+      for (const source of sources) {
+        const kind = String(source?.audioKind || '').toLowerCase();
+        if (kind === 'multi') {
+          kinds.add('dub');
+          kinds.add('sub');
+        } else if (kind === 'dub' || kind === 'sub') {
+          kinds.add(kind);
+        }
       }
-      if (!availableLanguages.some((language) => language.id === activeLanguageId)) {
-        activeLanguageId = availableLanguages[0]?.id || activeLanguageId;
+      const options = [];
+      if (kinds.has('dub')) options.push({ id: 'dub', label: 'English Dub', languageCode: 'en', isDub: true });
+      if (kinds.has('sub')) options.push({ id: 'sub', label: 'Japanese (Sub)', languageCode: 'ja', isDub: false });
+      return options;
+    };
+    const withTorrentFallbacks = (base = []) => {
+      const sources = [...base];
+      const keys = new Set(sources.map((source) => source.streamId || source.uri));
+      for (const torrent of torrentSources) {
+        const key = torrent.streamId || torrent.uri;
+        if (keys.has(key)) continue;
+        keys.add(key);
+        sources.push(torrent);
       }
+      return sources;
+    };
+    const finalize = (sources, message) => {
+      const languages = languageOptionsFor(sources);
+      const activeLanguageId = languages.find((language) => language.id === requested)?.id
+        || languages[0]?.id
+        || '';
       return {
         status: PLAYBACK_STATUS.AVAILABLE,
         sources,
         subtitles: [],
-        languages: availableLanguages,
+        languages,
         activeLanguageId,
-        message: `AnimeTosho via ${sources[0].sourceProviderId.replace('animetosho:', '')}`
+        message
       };
+    };
+
+    if (ddlSources.length > 0) {
+      // Keep the torrent(s) as secondary sources so a later DDL failure can
+      // still fall back without another availability request, and so the
+      // other audio kind stays playable.
+      return finalize(
+        withTorrentFallbacks(ddlSources),
+        `AnimeTosho via ${ddlSources[0].sourceProviderId.replace('animetosho:', '')}`
+      );
     }
 
     // Torrent fallback: used when DDL is unavailable or too slow.
-    if (usableTorrentSource) {
-      const sources = [usableTorrentSource];
-      const availableLanguages = playableLanguages(languages, sources);
-      if (!availableLanguages.some((language) => language.id === activeLanguageId)) {
-        activeLanguageId = availableLanguages[0]?.id || activeLanguageId;
-      }
-      return {
-        status: PLAYBACK_STATUS.AVAILABLE,
-        sources,
-        subtitles: [],
-        languages: availableLanguages,
-        activeLanguageId,
-        message: 'AnimeTosho via torrent fallback'
-      };
+    if (torrentSources.length > 0) {
+      return finalize(torrentSources, 'AnimeTosho via torrent fallback');
     }
 
     return {
       status: PLAYBACK_STATUS.NO_STREAM_FOUND,
       sources: [],
       subtitles: [],
-      languages,
-      activeLanguageId,
+      languages: [],
+      activeLanguageId: '',
       message: ranked[0]?.release?.ddlHosts?.length
         ? `AnimeTosho found DDL mirrors but none resolved (${attempts.slice(0, 2).join(', ') || 'timeout'}).`
         : 'AnimeTosho found releases but no DDL mirror or torrent fallback is available.'

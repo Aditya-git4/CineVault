@@ -58,13 +58,6 @@ function dedupeStrings(values = []) {
   return out;
 }
 
-function playableLanguages(languages = [], sources = []) {
-  const kinds = new Set((sources || []).map((source) => source.audioKind));
-  if (kinds.has('multi')) return languages;
-  const filtered = (languages || []).filter((language) => kinds.has(language.id));
-  return filtered.length > 0 ? filtered : languages;
-}
-
 /** Search variants for one episode number ("7", "07", "1163"). */
 function episodeVariants(number) {
   const num = Number(number) || 0;
@@ -197,30 +190,78 @@ export class NyaaProvider {
     return items;
   }
 
-  async collectReleases(titles, numbers, audioPreference = 'sub') {
-    const queries = [];
-    for (const title of titles.slice(0, 2)) {
-      for (const number of numbers.slice(0, 2)) {
-        for (const variant of episodeVariants(number).slice(0, 2)) {
-          queries.push(`${title} ${variant}`);
+  /**
+   * Nyaa throttles bursts of RSS requests, and a dropped query silently hides
+   * a whole release group. Fetch with a small worker pool instead of firing
+   * every query at once.
+   */
+  async fetchQueries(queries = [], concurrency = 4) {
+    const results = new Array(queries.length);
+    let next = 0;
+    const workers = Array.from(
+      { length: Math.min(Math.max(1, concurrency), queries.length) },
+      async () => {
+        while (next < queries.length) {
+          const index = next;
+          next += 1;
+          try {
+            results[index] = { status: 'fulfilled', value: await this.fetchItems(queries[index]) };
+          } catch (error) {
+            results[index] = { status: 'rejected', reason: error };
+          }
         }
       }
-    }
+    );
+    await Promise.all(workers);
+    return results;
+  }
 
-    // Dub releases are tagged "English Dub" or "Dual Audio" in the release
-    // title, but the default search query would never surface them. Add a
-    // couple of targeted queries when the user asked for dub.
-    if (String(audioPreference || '').toLowerCase() === 'dub' && titles[0]) {
-      const primary = episodeVariants(numbers[0]).slice(0, 2);
-      for (const variant of primary) queries.push(`${titles[0]} ${variant} dub`);
-      queries.push(`${titles[0]} dual audio`);
+  async collectReleases(titles, numbers, audioPreference = 'sub', { season = 0, episode = 0 } = {}) {
+    // Nyaa search is token/substring based and returns the 75 newest matches,
+    // so a bare "Title 1" query for an airing show is often all recent
+    // episodes. Prefer precise "SxxExx" queries, then dash/EP forms, then the
+    // generic space-separated form.
+    const pad = (value) => String(value).padStart(2, '0');
+    const isDub = String(audioPreference || '').toLowerCase() === 'dub';
+
+    const queriesForTitle = (title) => {
+      const list = [];
+      if (Number(season) > 0 && Number(episode) > 0) {
+        list.push(`${title} S${pad(season)}E${pad(episode)}`);
+        list.push(`${title} S${Number(season)}E${Number(episode)}`);
+      }
+      for (const number of numbers.slice(0, 3)) {
+        for (const variant of episodeVariants(number).slice(0, 2)) {
+          list.push(`${title} - ${variant}`);
+          list.push(`${title} EP${variant}`);
+          list.push(`${title} ${variant}`);
+        }
+      }
+      // Dub releases are tagged "English Dub" or "Dual Audio" in the release
+      // title, but the default search query would never surface them.
+      if (isDub) {
+        if (Number(season) > 0 && Number(episode) > 0) {
+          list.push(`${title} S${pad(season)}E${pad(episode)} dub`);
+        }
+        list.push(`${title} dual audio`);
+      }
+      return list;
+    };
+
+    // Interleave titles so a low cap still queries every title (the English
+    // and native names often match different release groups).
+    const perTitle = titles.slice(0, 2).map((title) => dedupeStrings(queriesForTitle(title)));
+    const queries = [];
+    const longest = perTitle.reduce((max, list) => Math.max(max, list.length), 0);
+    for (let index = 0; index < longest; index += 1) {
+      for (const list of perTitle) {
+        if (list[index]) queries.push(list[index]);
+      }
     }
 
     const collected = [];
     const seen = new Set();
-    const results = await Promise.allSettled(
-      dedupeStrings(queries).slice(0, 8).map((query) => this.fetchItems(query))
-    );
+    const results = await this.fetchQueries(dedupeStrings(queries).slice(0, 12));
     for (const result of results) {
       if (result.status !== 'fulfilled') continue;
       for (const item of result.value) {
@@ -250,6 +291,9 @@ export class NyaaProvider {
         titles,
         season,
         episode: number,
+        // Lets "S01E1162" pass the season check when 1162 is the absolute
+        // number even though the app reports S23E07.
+        absoluteEpisode: absolute,
         audioPreference
       }, { limit: 30 });
 
@@ -331,7 +375,10 @@ export class NyaaProvider {
 
     let releases = [];
     try {
-      releases = await this.collectReleases(query.titles, wanted, requested);
+      releases = await this.collectReleases(query.titles, wanted, requested, {
+        season: Number(season) || 0,
+        episode: Number(episode) || 0
+      });
     } catch (err) {
       return {
         status: PLAYBACK_STATUS.PROVIDER_UNAVAILABLE,
@@ -361,36 +408,58 @@ export class NyaaProvider {
       relativeNumber: Number(episode) || 0
     });
 
-    const hasDub = ranked.some((entry) => entry.release.parsed?.audioKind === 'dub' || entry.release.parsed?.audioKind === 'multi');
-    const hasSub = ranked.some((entry) => entry.release.parsed?.audioKind === 'sub' || entry.release.parsed?.audioKind === 'multi');
-    const languages = [];
-    if (hasDub) languages.push({ id: 'dub', label: 'English Dub', languageCode: 'en', isDub: true });
-    if (hasSub) languages.push({ id: 'sub', label: 'Japanese (Sub)', languageCode: 'ja', isDub: false });
-
+    // Supply at least one playable torrent per advertised audio kind, not just
+    // for the requested preference. This is what lets the player show
+    // "English Dub" for a sub-first launch and actually play it on switch.
     const sources = [];
-    for (const entry of ranked) {
-      if (sources.length >= this.maxCandidates) break;
+    const usedKeys = new Set();
+    const advertised = [];
+    const kindCovers = (kind) => (kind === 'dub' ? ['dub', 'multi'] : kind === 'sub' ? ['sub', 'multi'] : []);
+    const cap = Math.max(this.maxCandidates, 2);
+    const addEntry = (entry) => {
+      if (!entry || sources.length >= cap) return false;
       const source = this.buildTorrentSource(entry, { season });
-      if (source && source.supported && !source.isDrmProtected) sources.push(source);
+      if (!source || !source.supported || source.isDrmProtected) return false;
+      const key = source.streamId || source.uri;
+      if (usedKeys.has(key)) return false;
+      usedKeys.add(key);
+      sources.push(source);
+      return true;
+    };
+
+    for (const kind of [requested, requested === 'dub' ? 'sub' : 'dub']) {
+      const entry = ranked.find((item) => kindCovers(kind).includes(item.release.parsed?.audioKind));
+      if (!entry) continue;
+      const added = addEntry(entry);
+      const covered = added || sources.some((source) => kindCovers(kind).includes(String(source.audioKind || '').toLowerCase()));
+      if (covered && !advertised.includes(kind)) advertised.push(kind);
+    }
+    // Fill any leftover slots with the next best streams.
+    for (const entry of ranked) {
+      if (sources.length >= cap) break;
+      addEntry(entry);
     }
 
     if (sources.length === 0) {
       return {
         status: PLAYBACK_STATUS.NO_STREAM_FOUND,
-        sources: [], subtitles: [], languages, activeLanguageId: '',
+        sources: [], subtitles: [], languages: [], activeLanguageId: '',
         message: 'Nyaa found releases but none could be turned into a stream.'
       };
     }
 
-    const availableLanguages = playableLanguages(languages, sources);
-    const activeLanguageId = availableLanguages.find((language) => language.id === requested)?.id
-      || availableLanguages[0]?.id
+    const languages = [];
+    if (advertised.includes('dub')) languages.push({ id: 'dub', label: 'English Dub', languageCode: 'en', isDub: true });
+    if (advertised.includes('sub')) languages.push({ id: 'sub', label: 'Japanese (Sub)', languageCode: 'ja', isDub: false });
+
+    const activeLanguageId = languages.find((language) => language.id === requested)?.id
+      || languages[0]?.id
       || '';
     return {
       status: PLAYBACK_STATUS.AVAILABLE,
       sources,
       subtitles: [],
-      languages: availableLanguages,
+      languages,
       activeLanguageId,
       message: `Nyaa torrent ${sources[0].quality}`.trim()
     };

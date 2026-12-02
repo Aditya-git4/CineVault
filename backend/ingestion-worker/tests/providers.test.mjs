@@ -101,6 +101,58 @@ test('Nyaa provider advertises and returns dub when requested', async () => {
   assert.ok(queries.some((url) => /dual[ +]audio/i.test(decodeURIComponent(url.replace(/\+/g, ' ')))));
 });
 
+test('Nyaa advertises both audio kinds and keeps a source for each', async () => {
+  const xml = nyalaRss([
+    { id: 15, title: '[SubsPlease] Frieren - 05 (1080p)', hash: '1'.repeat(40) },
+    { id: 16, title: '[Yameii] Frieren - 05 [English Dub] [1080p]', hash: '2'.repeat(40) }
+  ]);
+  const provider = new NyaaProvider({
+    enabled: true,
+    torrentBridgeBaseUrl: 'http://bridge:8098',
+    torrentBridgeToken: TOKEN,
+    maxCandidates: 2,
+    fetchImpl: async () => ({ ok: true, text: async () => xml })
+  });
+  const match = await provider.matchMedia({ title: 'Frieren', mediaType: 'ANIME' });
+  // Ask for sub first: the dub option must still be offered (and playable).
+  const result = await provider.resolveSources({ externalId: match.externalId, season: 1, episode: 5, audioPreference: 'sub' });
+  assert.equal(result.status, 'AVAILABLE');
+  assert.equal(result.activeLanguageId, 'sub');
+  assert.deepEqual(result.languages.map((language) => language.id).sort(), ['dub', 'sub']);
+  assert.ok(result.sources.some((source) => source.audioKind === 'dub'));
+  assert.ok(result.sources.some((source) => source.audioKind === 'sub'));
+});
+
+test('Nyaa searches precise SxxExx queries and matches a bare-range batch', async () => {
+  const xml = nyalaRss([
+    { id: 31, title: '[Raze] Overgeared - 01-10 (Dual-Audio) (Multi-Sub) x265 10bit 1080p', hash: '3'.repeat(40), seeders: 40 },
+    { id: 32, title: '[Anime Time] Overgeared - S01E01 [1080p][Dual-Audio][Multi-Sub]', hash: '4'.repeat(40), seeders: 20 }
+  ]);
+  const queries = [];
+  const provider = new NyaaProvider({
+    enabled: true,
+    torrentBridgeBaseUrl: 'http://bridge:8098',
+    torrentBridgeToken: TOKEN,
+    numbering: {
+      episodeCandidates: async () => [1],
+      absoluteEpisode: async () => 1
+    },
+    fetchImpl: async (url) => {
+      queries.push(decodeURIComponent(String(url)));
+      return { ok: true, text: async () => xml };
+    }
+  });
+  const match = await provider.matchMedia({ title: 'Overgeared', mediaType: 'ANIME', tmdbId: '324502' });
+  const result = await provider.resolveSources({ externalId: match.externalId, season: 1, episode: 1, audioPreference: 'sub' });
+  assert.equal(result.status, 'AVAILABLE');
+  // The explicit single episode outranks the 01-10 batch.
+  assert.match(decodeURIComponent(result.sources[0].uri), /[?&]episode=1(&|$)/);
+  assert.ok(
+    queries.some((url) => /Overgeared S01E01/i.test(url.replace(/\+/g, ' '))),
+    'expected a precise SxxExx query'
+  );
+});
+
 test('Nyaa prefers the absolute episode over a seasonless relative match', async () => {
   const xml = nyalaRss([
     { id: 21, title: '[SubsPlease] One Piece - 07 (1080p)', hash: 'e'.repeat(40) },
@@ -201,6 +253,17 @@ test('Episode numbering is inert without TMDB credentials', async () => {
   const numbering = new EpisodeNumbering({ fetchImpl: async () => { throw new Error('should not fetch'); } });
   assert.equal(numbering.enabled, false);
   assert.deepEqual(await numbering.episodeCandidates({ tmdbId: '1', season: 3, episode: 7 }), [7]);
+});
+
+test('aggregate failure messages name every failing provider', () => {
+  const engine = Object.create(PlaybackEngine.prototype);
+  const statuses = [
+    { name: 'AnimeTosho', status: 'NO_STREAM_FOUND', message: 'No AnimeTosho release matched this title/episode.' },
+    { name: 'Nyaa', status: 'NO_STREAM_FOUND', message: 'Nyaa found releases but none could be turned into a stream.' }
+  ];
+  const message = engine.aggregateFailureMessage(statuses, 'NO_STREAM_FOUND');
+  assert.match(message, /AnimeTosho: No AnimeTosho release/);
+  assert.match(message, /Nyaa: Nyaa found releases/);
 });
 
 test('optional providers are skipped only when playback is already satisfied', () => {

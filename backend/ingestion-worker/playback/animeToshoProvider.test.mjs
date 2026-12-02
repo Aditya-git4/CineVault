@@ -91,6 +91,39 @@ test('parseReleaseTitle treats dual audio as multi and detects batches', () => {
   assert.equal(batch.season, 2);
 });
 
+test('parseEpisode records the span of a bare batch range', () => {
+  const bare = parseEpisode('[Raze] Overgeared - 01-10 (Dual-Audio) (Multi-Sub) x265 10bit 1080p');
+  assert.equal(bare.episode, 1);
+  assert.equal(bare.episodeStart, 1);
+  assert.equal(bare.episodeEnd, 10);
+  assert.equal(bare.isBatch, true);
+
+  // A single episode must not be mistaken for a range.
+  const single = parseEpisode('[SubsPlease] Sousou no Frieren - 05 (1080p)');
+  assert.equal(single.episode, 5);
+  assert.equal(single.isBatch, false);
+
+  // Year spans and resolutions are not episode ranges.
+  const year = parseEpisode('Show 2020-2024 1080p');
+  assert.equal(year.isBatch, false);
+});
+
+test('rankReleases accepts an absolute-numbered release across seasons', () => {
+  const release = {
+    title: 'One Piece S01E1162 A Gargantuan Wave of Emotion 1080p',
+    ddlHosts: ['gofile'],
+    magnet: 'magnet:?x',
+    parsed: parseReleaseTitle('One Piece S01E1162 A Gargantuan Wave of Emotion 1080p')
+  };
+  // Without the absolute hint the season label (1) does not match S23.
+  assert.deepEqual(rankReleases([release], { title: 'One Piece', season: 23, episode: 1162 }), []);
+  // With it, the absolute episode wins even though the season label differs.
+  const ranked = rankReleases([release], {
+    title: 'One Piece', season: 23, episode: 1162, absoluteEpisode: 1162
+  });
+  assert.equal(ranked.length, 1);
+});
+
 test('parseEpisode records the span of a batch range', () => {
   const se = parseEpisode('[ToonsHub] BLEACH Thousand-Year Blood War S01E41-E50 1080p [Batch]');
   assert.equal(se.season, 1);

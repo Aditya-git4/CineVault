@@ -132,6 +132,22 @@ export function parseEpisode(title = '') {
   const bracketRange = text.match(/[\[(]\s*(\d{1,4})\s*[-~]\s*(\d{1,4})\s*[\])]/);
   const isBatchWord = /\b(batch|complete|season\s+pack)\b/i.test(text);
 
+  // Bare ranges are extremely common in batch names and carry no S/E marker:
+  //   "[Raze] Overgeared - 01-10 (Dual-Audio)"  -> episodes 1..10
+  // Capture them before the generic matcher below grabs the last number (10).
+  const bareRangeMatch = text.match(/(?:^|[\s\-–—(])(\d{1,4})\s*[-~–—]\s*(\d{1,4})(?=\s|$|[\[(])/);
+  let bareRange = null;
+  if (bareRangeMatch) {
+    const start = Number(bareRangeMatch[1]) || 0;
+    const end = Number(bareRangeMatch[2]) || 0;
+    // Ignore year spans ("2020-2024") and resolution-like values.
+    const looksLikeYear = start >= 1900 && start <= 2099 && end >= 1900 && end <= 2099;
+    const looksLikeResolution = /^(?:2160|1080|720|480|360)$/.test(bareRangeMatch[1]);
+    if (end > start && !looksLikeYear && !looksLikeResolution) {
+      bareRange = bareRangeMatch;
+    }
+  }
+
   let season = 0;
   const seasonExplicit = text.match(/\bS(\d{1,2})\b/i)
     || text.match(/\bSeason\s*(\d{1,2})\b/i)
@@ -151,6 +167,12 @@ export function parseEpisode(title = '') {
     season = Number(sDashRange[1]) || season;
     episodeStart = Number(sDashRange[2]) || 0;
     episodeEnd = Number(sDashRange[3]) || 0;
+    episode = episodeStart;
+  } else if (bareRange) {
+    // "[Raze] Overgeared - 01-10 (Dual-Audio)" spans episodes 1..10; without
+    // this branch the generic matcher below would read it as episode 10 only.
+    episodeStart = Number(bareRange[1]) || 0;
+    episodeEnd = Number(bareRange[2]) || 0;
     episode = episodeStart;
   } else {
     const se = text.match(/\bS(\d{1,2})\s*E(?:P)?\s*(\d{1,4})\b/i);
@@ -189,7 +211,7 @@ export function parseEpisode(title = '') {
   }
 
   const isBatch = Boolean(
-    seRange || sDashRange || bracketRange || isBatchWord
+    seRange || sDashRange || bareRange || bracketRange || isBatchWord
     || (season > 0 && episode === 0 && /\bS\d{1,2}\b/i.test(text))
   );
 
@@ -224,6 +246,7 @@ export function scoreRelease(release, request = {}) {
   if (!release) return null;
   const wantEpisode = Number(request.episode || 0);
   const wantSeason = Number(request.season || 0);
+  const absoluteEpisode = Number(request.absoluteEpisode || 0);
   const wantAudio = String(request.audioPreference || 'sub').toLowerCase() === 'dub' ? 'dub' : 'sub';
 
   const parsed = release.parsed || parseReleaseTitle(release.title);
@@ -243,7 +266,11 @@ export function scoreRelease(release, request = {}) {
     }
   }
   if (wantSeason > 0 && parsed.season > 0 && parsed.season !== wantSeason) {
-    return null;
+    // Long-runners are often encoded as "S01E1162" (season 1, absolute episode)
+    // even though TMDB reports "S23E07". When the parsed episode is the known
+    // absolute number for this request, accept it and ignore the season label.
+    const absoluteMatch = absoluteEpisode > 0 && Number(parsed.episode) === absoluteEpisode;
+    if (!absoluteMatch) return null;
   }
 
   const queryTitles = Array.isArray(request.titles) && request.titles.length > 0
