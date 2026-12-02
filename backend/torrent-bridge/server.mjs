@@ -23,6 +23,15 @@ import http from 'node:http';
 import crypto from 'node:crypto';
 import WebTorrent from 'webtorrent';
 
+// A single malformed or unsupported torrent must never take down the whole
+// bridge (which would break every concurrent stream). Log and keep serving.
+process.on('unhandledRejection', (err) => {
+  console.error(`[torrent-bridge] unhandled rejection: ${err?.message || err}`);
+});
+process.on('uncaughtException', (err) => {
+  console.error(`[torrent-bridge] uncaught exception: ${err?.message || err}`);
+});
+
 const PORT = Number(process.env.TORRENT_BRIDGE_PORT || 8098);
 const TOKEN = String(process.env.TORRENT_BRIDGE_INTERNAL_TOKEN || '').trim();
 const MIN_TOKEN_LEN = 16;

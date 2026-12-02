@@ -8,7 +8,7 @@
     "start": "node server.mjs"
   },
   "dependencies": {
-    "webtorrent": "^2.5.1"
+    "webtorrent": "^3.0.21"
   },
   "engines": {
     "node": ">=22.0.0"
