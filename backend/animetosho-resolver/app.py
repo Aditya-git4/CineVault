@@ -350,17 +350,90 @@ class BrowserSession:
 # --------------------------------------------------------------------------- #
 
 
-def _first_captured(session: BrowserSession, page) -> dict[str, Any] | None:
-    if session.captured:
-        best = max(session.captured, key=lambda item: item.get("sizeBytes", 0))
+def _probe_media(session: BrowserSession, url: str) -> dict[str, Any] | None:
+    """Verify a candidate URL actually serves media before returning it.
+
+    Captured URLs can include ad banners or interstitials (for example an
+    AkiraBox "download" anchor that points at a promo page). A tiny ranged
+    request distinguishes a real file from an HTML page, and reusing the
+    session cookie keeps hosts such as GoFile happy.
+    """
+    if cffi_requests is None or not _is_http(url):
+        return None
+    headers = {
+        "Accept": "*/*",
+        "Range": "bytes=0-2047",
+        "Referer": "https://animetosho.org/",
+    }
+    cookie = session_cookie_header(session)
+    if cookie:
+        headers["Cookie"] = cookie
+    try:
+        resp = cffi_requests.get(
+            url,
+            headers=headers,
+            stream=True,
+            timeout=20,
+            impersonate="chrome",
+            allow_redirects=True,
+        )
+    except Exception:  # noqa: BLE001 - a failed probe is just a rejected candidate
+        return None
+    try:
+        if resp.status_code not in (200, 206):
+            return None
+        mime = str(resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+        disposition = str(resp.headers.get("content-disposition") or "").lower()
+        size = int(resp.headers.get("content-length") or 0)
+        final = str(resp.url or url)
+        if mime.startswith("text/") or "html" in mime or "json" in mime or "xml" in mime:
+            return None
+        video_mime = mime.startswith("video/") or "octet-stream" in mime or "matroska" in mime
+        video_url = any(ext in final.lower() for ext in VIDEO_EXTENSIONS)
+        if "attachment" in disposition and video_url:
+            video_mime = True
+        # Reject small generic payloads; a real episode is far larger.
+        if not video_mime and not video_url:
+            return None
+        if not video_mime and size and size < 512 * 1024:
+            return None
         return {
-            "directUrl": best["url"],
-            "mimeType": best.get("mimeType") or "",
-            "sizeBytes": int(best.get("sizeBytes") or 0),
+            "directUrl": final,
+            "mimeType": mime,
+            "sizeBytes": size,
             "headers": {},
         }
+    finally:
+        try:
+            resp.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _first_captured(session: BrowserSession, page) -> dict[str, Any] | None:
+    ordered: list[dict[str, Any]] = []
+    if session.captured:
+        ordered = sorted(
+            session.captured,
+            key=lambda item: item.get("sizeBytes", 0),
+            reverse=True,
+        )
+    seen: set[str] = set()
+    for item in ordered:
+        url = str(item.get("url") or "")
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        probed = _probe_media(session, url)
+        if probed:
+            return probed
     for url in session.collect_page_candidates(page):
-        return {"directUrl": url, "mimeType": "", "sizeBytes": 0, "headers": {}}
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        probed = _probe_media(session, url)
+        if probed:
+            return probed
     return None
 
 

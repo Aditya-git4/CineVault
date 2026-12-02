@@ -340,7 +340,10 @@ export class AnimeToshoProvider {
   async resolveReleaseDdl(release) {
     const hosts = DDL_PREFERENCE.filter((host) => release.ddl?.[host]);
     if (hosts.length === 0) return null;
-    if (hosts.length === 1) return this.resolveHost(hosts[0], release.ddl[hosts[0]].url);
+    if (hosts.length === 1) {
+      const only = await this.resolveHost(hosts[0], release.ddl[hosts[0]].url);
+      return only?.ok ? only : null;
+    }
 
     // Race mirrors: the sidecar serialises browser work, so waiting for every
     // host sequentially would blow the backend request budget. The first
@@ -484,7 +487,7 @@ export class AnimeToshoProvider {
       // used through the torrent bridge, which matches the episode by filename.
       if (release.parsed?.isBatch) continue;
       const resolved = await this.resolveReleaseDdl(release);
-      if (!resolved) {
+      if (!resolved?.ok || !resolved.directUrl) {
         attempts.push(`${release.parsed?.quality || '?'}:${(release.ddlHosts || []).join('/')}`);
         continue;
       }
