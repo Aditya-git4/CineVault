@@ -312,6 +312,9 @@ services:
         target: /data
         tmpfs:
           size: 1024m
+          # Compose serialises `mode` as a decimal integer, so 1023 here is
+          # octal 1777 (drwxrwxrwt). `mode: 1777` would become octal 3361.
+          mode: 1023
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8098/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 30s
