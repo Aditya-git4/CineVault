@@ -222,13 +222,22 @@ export class NyaaProvider {
     // episodes. Prefer precise "SxxExx" queries, then dash/EP forms, then the
     // generic space-separated form.
     const pad = (value) => String(value).padStart(2, '0');
-    const isDub = String(audioPreference || '').toLowerCase() === 'dub';
 
     const queriesForTitle = (title) => {
       const list = [];
-      if (Number(season) > 0 && Number(episode) > 0) {
+      const hasEpisode = Number(season) > 0 && Number(episode) > 0;
+      if (hasEpisode) {
         list.push(`${title} S${pad(season)}E${pad(episode)}`);
         list.push(`${title} S${Number(season)}E${Number(episode)}`);
+        list.push(`${title} S${pad(season)}E${pad(episode)} dub`);
+      }
+      // Alternate audio discovery: even a sub-first request must learn that a
+      // dub/dual-audio release exists, or the player can never offer it.
+      list.push(`${title} dual audio`);
+      for (const number of numbers.slice(0, 2)) {
+        for (const variant of episodeVariants(number).slice(0, 2)) {
+          list.push(`${title} ${variant} dub`);
+        }
       }
       for (const number of numbers.slice(0, 3)) {
         for (const variant of episodeVariants(number).slice(0, 2)) {
@@ -236,14 +245,6 @@ export class NyaaProvider {
           list.push(`${title} EP${variant}`);
           list.push(`${title} ${variant}`);
         }
-      }
-      // Dub releases are tagged "English Dub" or "Dual Audio" in the release
-      // title, but the default search query would never surface them.
-      if (isDub) {
-        if (Number(season) > 0 && Number(episode) > 0) {
-          list.push(`${title} S${pad(season)}E${pad(episode)} dub`);
-        }
-        list.push(`${title} dual audio`);
       }
       return list;
     };
@@ -261,7 +262,7 @@ export class NyaaProvider {
 
     const collected = [];
     const seen = new Set();
-    const results = await this.fetchQueries(dedupeStrings(queries).slice(0, 12));
+    const results = await this.fetchQueries(dedupeStrings(queries).slice(0, 16));
     for (const result of results) {
       if (result.status !== 'fulfilled') continue;
       for (const item of result.value) {
