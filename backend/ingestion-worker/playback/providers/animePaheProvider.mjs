@@ -113,7 +113,7 @@ function rankDownloadOptions(options = [], requested = 'sub') {
 
 export class AnimePaheProvider {
   constructor({
-    baseUrl = 'https://animepahe.ng',
+    baseUrl = 'https://animepahe.pw',
     resolverBaseUrl = '',
     resolverToken = '',
     enabled = false,

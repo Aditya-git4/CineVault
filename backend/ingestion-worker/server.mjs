@@ -338,9 +338,12 @@ export async function createCineVaultBackend(options = {}) {
       baseUrl: env.ANIMEPAHE_BASE_URL || 'https://animepahe.ng',
       resolverBaseUrl: env.ANIMETOSHO_RESOLVER_BASE_URL || '',
       resolverToken: env.ANIMETOSHO_RESOLVER_INTERNAL_TOKEN || '',
-      // On by default when the shared resolver exists; opt out with
-      // ANIMEPAHE_ENABLED=false. Without a resolver the provider stays inert.
-      enabled: String(env.ANIMEPAHE_ENABLED ?? 'true').toLowerCase() !== 'false',
+      // Opt-in only: every known AnimePahe domain is Cloudflare-gated and the
+      // resolver cannot pass the challenge from a datacenter IP (verified Dec 2
+      // 2026: animepahe.pw/.com return "Just a moment", .ng/.ch are fake
+      // WordPress mirrors). Leave disabled until a reachable domain exists so
+      // it never adds latency to the providers that do work.
+      enabled: String(env.ANIMEPAHE_ENABLED || '').toLowerCase() === 'true',
       timeoutMs: Number(env.ANIMEPAHE_TIMEOUT_MS || 40000),
       searchTimeoutMs: Number(env.ANIMEPAHE_SEARCH_TIMEOUT_MS || 15000),
       maxCandidates: Number(env.ANIMEPAHE_MAX_CANDIDATES || 2),
