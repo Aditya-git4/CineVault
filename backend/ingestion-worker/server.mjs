@@ -319,6 +319,7 @@ export async function createCineVaultBackend(options = {}) {
       timeoutMs: Number(env.ANIMETOSHO_RESOLVER_TIMEOUT_MS || 45000),
       feedTimeoutMs: Number(env.ANIMETOSHO_FEED_TIMEOUT_MS || 12000),
       maxCandidates: Number(env.ANIMETOSHO_MAX_CANDIDATES || 3),
+      ddlRaceMs: Number(env.ANIMETOSHO_DDL_RACE_MS || 12000),
       fetchImpl: options.fetchImpl
     }),
     new TuiProvider({

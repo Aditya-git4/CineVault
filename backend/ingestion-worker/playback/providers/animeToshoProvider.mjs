@@ -69,6 +69,18 @@ function playableLanguages(languages = [], sources = []) {
   return filtered.length > 0 ? filtered : languages;
 }
 
+// Torrents accept batches, so pick the best-ranked release that has a magnet,
+// preferring the requested audio kind when one exists.
+function pickTorrentCandidate(ranked = [], requestedAudio = 'sub') {
+  const withMagnet = (ranked || []).filter((candidate) => candidate.release?.magnet);
+  if (withMagnet.length === 0) return null;
+  const preferred = withMagnet.find((candidate) => {
+    const kind = candidate.release?.parsed?.audioKind;
+    return kind === requestedAudio || kind === 'multi';
+  });
+  return preferred || withMagnet[0];
+}
+
 export class AnimeToshoProvider {
   constructor({
     feedBaseUrl = DEFAULT_FEED_BASE_URL,
@@ -80,6 +92,7 @@ export class AnimeToshoProvider {
     timeoutMs = 45000,
     feedTimeoutMs = 12000,
     maxCandidates = 3,
+    ddlRaceMs = 12000,
     fetchImpl = fetch
   } = {}) {
     this.id = 'animetosho';
@@ -108,6 +121,9 @@ export class AnimeToshoProvider {
     this.timeoutMs = Math.max(5000, Number(timeoutMs) || 20000);
     this.feedTimeoutMs = Math.max(2000, Number(feedTimeoutMs) || 12000);
     this.maxCandidates = Math.max(1, Math.min(6, Number(maxCandidates) || 3));
+    // How long a DDL mirror may take before the (much faster to start) torrent
+    // fallback wins. DDL is still used when it resolves inside this window.
+    this.ddlRaceMs = Math.max(2000, Math.min(Number(ddlRaceMs) || 12000, this.timeoutMs));
     this.fetchImpl = fetchImpl;
 
     // matchMedia -> resolveSources hand-off. The engine passes only a stable
@@ -312,13 +328,14 @@ export class AnimeToshoProvider {
     return collected;
   }
 
-  async resolveHost(host, url) {
+  async resolveHost(host, url, { signal } = {}) {
     const started = Date.now();
     try {
       const resp = await fetchWithTimeout(this.fetchImpl, `${this.resolverBaseUrl}/api/animetosho/resolve`, {
         method: 'POST',
         headers: this.headers(),
-        body: JSON.stringify({ host, url })
+        body: JSON.stringify({ host, url }),
+        signal
       }, this.timeoutMs);
       const text = await resp.text();
       let data = null;
@@ -345,11 +362,11 @@ export class AnimeToshoProvider {
     }
   }
 
-  async resolveReleaseDdl(release) {
+  async resolveReleaseDdl(release, { signal } = {}) {
     const hosts = DDL_PREFERENCE.filter((host) => release.ddl?.[host]);
     if (hosts.length === 0) return null;
     if (hosts.length === 1) {
-      const only = await this.resolveHost(hosts[0], release.ddl[hosts[0]].url);
+      const only = await this.resolveHost(hosts[0], release.ddl[hosts[0]].url, { signal });
       return only?.ok ? only : null;
     }
 
@@ -360,7 +377,7 @@ export class AnimeToshoProvider {
       let pending = hosts.length;
       let settled = false;
       for (const host of hosts) {
-        this.resolveHost(host, release.ddl[host].url)
+        this.resolveHost(host, release.ddl[host].url, { signal })
           .then((result) => {
             if (result.ok && !settled) {
               settled = true;
@@ -481,42 +498,58 @@ export class AnimeToshoProvider {
     const requested = String(audioPreference || 'sub').toLowerCase() === 'dub' ? 'dub' : 'sub';
     let activeLanguageId = languages.find((l) => l.id === requested)?.id || languages[0]?.id || '';
 
-    const sources = [];
-    const attempts = [];
     const resolveStartedAt = Date.now();
     const resolveBudgetMs = Math.max(15000, Math.min(this.timeoutMs, 40000));
-    for (const candidate of ranked) {
-      if (sources.length >= this.maxCandidates) break;
-      if (Date.now() - resolveStartedAt > resolveBudgetMs) break;
-      const release = candidate.release;
-      if (!release.ddlHosts || release.ddlHosts.length === 0) continue;
-      // A batch DDL link usually points at a multi-file folder. Picking "the
-      // largest file" there can serve the wrong episode, so batches are only
-      // used through the torrent bridge, which matches the episode by filename.
-      if (release.parsed?.isBatch) continue;
-      const resolved = await this.resolveReleaseDdl(release);
-      if (!resolved?.ok || !resolved.directUrl) {
-        attempts.push(`${release.parsed?.quality || '?'}:${(release.ddlHosts || []).join('/')}`);
-        continue;
-      }
-      const source = normalizeSource({
-        provider: this.displayName,
-        sourceProviderId: `animetosho:${resolved.host}`,
-        uri: resolved.directUrl,
-        quality: release.parsed?.quality || 'Auto',
-        audioLanguage: release.parsed?.audioLabel || 'Original',
-        audioKind: release.parsed?.audioKind || 'original',
-        codec: release.parsed?.codec || '',
-        sizeLabel: release.sizeLabel || '',
-        headers: resolved.headers || {},
-        streamId: `animetosho:${resolved.host}:${hashKey(resolved.directUrl)}`
-      });
-      if (source && source.supported && !source.isDrmProtected) {
-        sources.push(source);
-      }
+    const ddlRaceMs = Math.max(2000, Math.min(this.ddlRaceMs, resolveBudgetMs));
+
+    // The torrent bridge needs only a magnet, so the fallback can be prepared
+    // up front and start streaming in a few seconds.
+    const torrentCandidate = this.torrentEnabled ? pickTorrentCandidate(ranked, requested) : null;
+    const torrentSource = torrentCandidate
+      ? this.buildTorrentSource(torrentCandidate.release, {
+          season: Number(season) || 0,
+          episode: Number(episode) || 0
+        })
+      : null;
+    const usableTorrentSource = torrentSource && torrentSource.supported && !torrentSource.isDrmProtected
+      ? torrentSource
+      : null;
+
+    // Resolve DDL mirrors in parallel with a short race window. DDL starts
+    // fastest once resolved, but a stuck mirror must never stall playback, so
+    // the torrent fallback wins when DDL exceeds the window.
+    const attempts = [];
+    const ddlController = new AbortController();
+    const ddlPromise = this.collectDdlSources(ranked, {
+      signal: ddlController.signal,
+      deadline: resolveStartedAt + resolveBudgetMs,
+      attempts
+    });
+    let raceTimer = null;
+    const raceResult = await Promise.race([
+      ddlPromise.then((result) => ({ result })),
+      new Promise((resolve) => {
+        raceTimer = setTimeout(() => resolve({ timedOut: true }), ddlRaceMs);
+      })
+    ]);
+    if (raceTimer) clearTimeout(raceTimer);
+
+    let ddlSources = [];
+    if (raceResult.result) {
+      ddlSources = raceResult.result;
+    } else if (!usableTorrentSource) {
+      // Nothing to fall back to, so let the slow DDL attempt finish.
+      ddlSources = await ddlPromise;
+    } else {
+      // Torrent won the race; cancel the browser work so the resolver is free.
+      ddlController.abort();
+      ddlPromise.catch(() => {});
     }
 
-    if (sources.length > 0) {
+    if (ddlSources.length > 0) {
+      // Keep the torrent as a secondary source so a later DDL failure can still
+      // fall back without another availability request.
+      const sources = usableTorrentSource ? [...ddlSources, usableTorrentSource] : [...ddlSources];
       // The advertised language must reflect what actually resolved, so the UI
       // never claims "English Dub" while only a sub stream is playable.
       const resolvedKinds = new Set(sources.map((s) => s.audioKind));
@@ -539,34 +572,21 @@ export class AnimeToshoProvider {
       };
     }
 
-    // Torrent fallback: only when no DDL mirror resolved.
-    if (this.torrentEnabled) {
-      for (const candidate of ranked) {
-        // The bridge indexes the torrent's file names and selects the file for
-        // this episode, so batch releases are safe to use as a fallback.
-        const torrentSource = this.buildTorrentSource(candidate.release, {
-          season: Number(season) || 0,
-          episode: Number(episode) || 0
-        });
-        if (torrentSource && torrentSource.supported) {
-          sources.push(torrentSource);
-          break;
-        }
+    // Torrent fallback: used when DDL is unavailable or too slow.
+    if (usableTorrentSource) {
+      const sources = [usableTorrentSource];
+      const availableLanguages = playableLanguages(languages, sources);
+      if (!availableLanguages.some((language) => language.id === activeLanguageId)) {
+        activeLanguageId = availableLanguages[0]?.id || activeLanguageId;
       }
-      if (sources.length > 0) {
-        const availableLanguages = playableLanguages(languages, sources);
-        if (!availableLanguages.some((language) => language.id === activeLanguageId)) {
-          activeLanguageId = availableLanguages[0]?.id || activeLanguageId;
-        }
-        return {
-          status: PLAYBACK_STATUS.AVAILABLE,
-          sources,
-          subtitles: [],
-          languages: availableLanguages,
-          activeLanguageId,
-          message: 'AnimeTosho via torrent fallback'
-        };
-      }
+      return {
+        status: PLAYBACK_STATUS.AVAILABLE,
+        sources,
+        subtitles: [],
+        languages: availableLanguages,
+        activeLanguageId,
+        message: 'AnimeTosho via torrent fallback'
+      };
     }
 
     return {
@@ -579,5 +599,43 @@ export class AnimeToshoProvider {
         ? `AnimeTosho found DDL mirrors but none resolved (${attempts.slice(0, 2).join(', ') || 'timeout'}).`
         : 'AnimeTosho found releases but no DDL mirror or torrent fallback is available.'
     };
+  }
+
+  // Resolve DDL mirrors for the best-ranked releases, stopping at the overall
+  // budget or when the caller aborts after the torrent fallback wins the race.
+  async collectDdlSources(ranked, { signal, deadline, attempts } = {}) {
+    const sources = [];
+    for (const candidate of ranked) {
+      if (sources.length >= this.maxCandidates) break;
+      if (signal?.aborted) break;
+      if (deadline && Date.now() > deadline) break;
+      const release = candidate.release;
+      if (!release.ddlHosts || release.ddlHosts.length === 0) continue;
+      // A batch DDL link usually points at a multi-file folder. Picking "the
+      // largest file" there can serve the wrong episode, so batches are only
+      // used through the torrent bridge, which matches the episode by filename.
+      if (release.parsed?.isBatch) continue;
+      const resolved = await this.resolveReleaseDdl(release, { signal });
+      if (!resolved?.ok || !resolved.directUrl) {
+        attempts.push(`${release.parsed?.quality || '?'}:${(release.ddlHosts || []).join('/')}`);
+        continue;
+      }
+      const source = normalizeSource({
+        provider: this.displayName,
+        sourceProviderId: `animetosho:${resolved.host}`,
+        uri: resolved.directUrl,
+        quality: release.parsed?.quality || 'Auto',
+        audioLanguage: release.parsed?.audioLabel || 'Original',
+        audioKind: release.parsed?.audioKind || 'original',
+        codec: release.parsed?.codec || '',
+        sizeLabel: release.sizeLabel || '',
+        headers: resolved.headers || {},
+        streamId: `animetosho:${resolved.host}:${hashKey(resolved.directUrl)}`
+      });
+      if (source && source.supported && !source.isDrmProtected) {
+        sources.push(source);
+      }
+    }
+    return sources;
   }
 }

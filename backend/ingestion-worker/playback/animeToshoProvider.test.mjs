@@ -296,6 +296,56 @@ test('AnimeToshoProvider falls back to torrent bridge when no DDL resolves', asy
   }
 });
 
+test('AnimeToshoProvider starts the torrent fallback when DDL is slow', async () => {
+  const mock = await startServer((req, res) => {
+    const url = new URL(req.url, 'http://localhost');
+    if (url.pathname === '/rss2') {
+      res.writeHead(200, { 'Content-Type': 'application/rss+xml' });
+      return res.end(rssFeed([
+        rssItem({
+          title: '[SubsPlease] Frieren S01E05 (1080p)',
+          magnet: 'magnet:?xt=urn:btih:slowddl',
+          gofile: 'https://gofile.io/d/SLOW'
+        })
+      ]));
+    }
+    // Never answer: simulates a mirror that stalls past the race window.
+    if (url.pathname === '/api/animetosho/resolve') return;
+    return json(res, 404, { error: 'not found' });
+  });
+
+  try {
+    const provider = new AnimeToshoProvider({
+      feedBaseUrl: mock.url,
+      resolverBaseUrl: mock.url,
+      resolverToken: TOKEN,
+      torrentBridgeBaseUrl: 'http://cinevault-torrent-bridge:8098',
+      torrentBridgeToken: TOKEN,
+      enabled: true,
+      timeoutMs: 20000,
+      ddlRaceMs: 2000
+    });
+
+    const match = await provider.matchMedia({ title: 'Frieren', mediaType: 'ANIME' });
+    const started = Date.now();
+    const outcome = await provider.resolveSources({
+      externalId: match.externalId,
+      season: 1,
+      episode: 5,
+      audioPreference: 'sub'
+    });
+    const elapsed = Date.now() - started;
+
+    assert.equal(outcome.status, PLAYBACK_STATUS.AVAILABLE);
+    assert.equal(outcome.sources.length, 1);
+    assert.equal(outcome.sources[0].sourceProviderId, 'animetosho:torrent');
+    // The stalled DDL request must not delay playback to its full timeout.
+    assert.ok(elapsed < 10000, `expected torrent fallback under 10s, took ${elapsed}ms`);
+  } finally {
+    await closeServer(mock);
+  }
+});
+
 test('AnimeToshoProvider reports NO_STREAM_FOUND when nothing matches the episode', async () => {
   const mock = await startServer((req, res) => {
     const url = new URL(req.url, 'http://localhost');
