@@ -61,6 +61,14 @@ function dedupeStrings(values = []) {
   return out;
 }
 
+/** Keep only languages backed by a resolved source (multi-audio backs both). */
+function playableLanguages(languages = [], sources = []) {
+  const kinds = new Set((sources || []).map((source) => source.audioKind));
+  if (kinds.has('multi')) return languages;
+  const filtered = (languages || []).filter((language) => kinds.has(language.id));
+  return filtered.length > 0 ? filtered : languages;
+}
+
 export class AnimeToshoProvider {
   constructor({
     feedBaseUrl = DEFAULT_FEED_BASE_URL,
@@ -69,7 +77,7 @@ export class AnimeToshoProvider {
     torrentBridgeBaseUrl = '',
     torrentBridgeToken = '',
     enabled = false,
-    timeoutMs = 20000,
+    timeoutMs = 45000,
     feedTimeoutMs = 12000,
     maxCandidates = 3,
     fetchImpl = fetch
@@ -512,16 +520,20 @@ export class AnimeToshoProvider {
       // The advertised language must reflect what actually resolved, so the UI
       // never claims "English Dub" while only a sub stream is playable.
       const resolvedKinds = new Set(sources.map((s) => s.audioKind));
+      const availableLanguages = playableLanguages(languages, sources);
       if (!resolvedKinds.has(requested) && !resolvedKinds.has('multi')) {
         const firstKind = sources[0]?.audioKind;
         if (firstKind === 'dub' || firstKind === 'sub') activeLanguageId = firstKind;
-        else if (languages.length > 0) activeLanguageId = languages[0].id;
+        else if (availableLanguages.length > 0) activeLanguageId = availableLanguages[0].id;
+      }
+      if (!availableLanguages.some((language) => language.id === activeLanguageId)) {
+        activeLanguageId = availableLanguages[0]?.id || activeLanguageId;
       }
       return {
         status: PLAYBACK_STATUS.AVAILABLE,
         sources,
         subtitles: [],
-        languages,
+        languages: availableLanguages,
         activeLanguageId,
         message: `AnimeTosho via ${sources[0].sourceProviderId.replace('animetosho:', '')}`
       };
@@ -542,11 +554,15 @@ export class AnimeToshoProvider {
         }
       }
       if (sources.length > 0) {
+        const availableLanguages = playableLanguages(languages, sources);
+        if (!availableLanguages.some((language) => language.id === activeLanguageId)) {
+          activeLanguageId = availableLanguages[0]?.id || activeLanguageId;
+        }
         return {
           status: PLAYBACK_STATUS.AVAILABLE,
           sources,
           subtitles: [],
-          languages,
+          languages: availableLanguages,
           activeLanguageId,
           message: 'AnimeTosho via torrent fallback'
         };

@@ -515,8 +515,11 @@ def _resolve_with_browser(session: BrowserSession, host: str, url: str, depth: i
             page.wait_for_timeout(5000)
             candidates = session.collect_page_candidates(page)
             for candidate in candidates:
-                if _looks_like_video(candidate):
-                    return {"directUrl": candidate, "mimeType": "", "sizeBytes": 0, "headers": {}}
+                if not _looks_like_video(candidate):
+                    continue
+                probed = _probe_media(session, candidate)
+                if probed:
+                    return probed
             if depth < 2:
                 for candidate in candidates:
                     mirror_host = _host_key(candidate)

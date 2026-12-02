@@ -316,7 +316,7 @@ export async function createCineVaultBackend(options = {}) {
       torrentBridgeBaseUrl: env.TORRENT_BRIDGE_BASE_URL || '',
       torrentBridgeToken: env.TORRENT_BRIDGE_INTERNAL_TOKEN || '',
       enabled: String(env.ANIMETOSHO_PROVIDER_ENABLED || '').toLowerCase() === 'true',
-      timeoutMs: Number(env.ANIMETOSHO_RESOLVER_TIMEOUT_MS || 20000),
+      timeoutMs: Number(env.ANIMETOSHO_RESOLVER_TIMEOUT_MS || 45000),
       feedTimeoutMs: Number(env.ANIMETOSHO_FEED_TIMEOUT_MS || 12000),
       maxCandidates: Number(env.ANIMETOSHO_MAX_CANDIDATES || 3),
       fetchImpl: options.fetchImpl
