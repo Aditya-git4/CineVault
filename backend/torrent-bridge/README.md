@@ -32,7 +32,8 @@ match, it returns 404 instead of silently playing the wrong episode.
 | --- | --- | --- |
 | `TORRENT_BRIDGE_INTERNAL_TOKEN` | *(required)* | Shared secret, >= 16 chars |
 | `TORRENT_BRIDGE_PORT` | `8098` | Listen port |
-| `TORRENT_IDLE_TTL_SECONDS` | `1800` | Destroy idle torrents after this |
+| `TORRENT_IDLE_TTL_SECONDS` | `600` | Destroy idle torrents after this |
+| `TORRENT_MAX_ACTIVE` | `2` | Max concurrent torrents (LRU eviction; each keeps its full file on tmpfs) |
 | `TORRENT_METADATA_TIMEOUT_MS` | `60000` | Wait for magnet metadata |
 
 ## Deployment

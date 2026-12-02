@@ -307,13 +307,17 @@ services:
     environment:
       - TORRENT_BRIDGE_INTERNAL_TOKEN=${TORRENT_BRIDGE_INTERNAL_TOKEN:-}
       - TORRENT_BRIDGE_PORT=8098
-      - TORRENT_IDLE_TTL_SECONDS=${TORRENT_IDLE_TTL_SECONDS:-1800}
+      - TORRENT_IDLE_TTL_SECONDS=${TORRENT_IDLE_TTL_SECONDS:-600}
       - TORRENT_METADATA_TIMEOUT_MS=${TORRENT_METADATA_TIMEOUT_MS:-60000}
+      - TORRENT_MAX_ACTIVE=${TORRENT_MAX_ACTIVE:-2}
     volumes:
       - type: tmpfs
         target: /data
         tmpfs:
-          size: 1024m
+          # A 1080p episode is ~1.5 GB and WebTorrent keeps every piece it has
+          # downloaded, so the tmpfs must fit at least one full file. Two
+          # concurrent torrents (~3 GB) fit comfortably in an 8 GB host.
+          size: 4g
           # Compose serialises `mode` as a decimal integer, so 1023 here is
           # octal 1777 (drwxrwxrwt). `mode: 1777` would become octal 3361.
           mode: 1023

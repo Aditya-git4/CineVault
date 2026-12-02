@@ -38,6 +38,10 @@ const MIN_TOKEN_LEN = 16;
 const DEV_NO_AUTH = ['1', 'true', 'yes'].includes(String(process.env.TORRENT_BRIDGE_DEV_NO_AUTH || '').toLowerCase());
 const IDLE_TTL_MS = Math.max(60_000, Number(process.env.TORRENT_IDLE_TTL_SECONDS || 1800) * 1000);
 const METADATA_TIMEOUT_MS = Math.max(10_000, Number(process.env.TORRENT_METADATA_TIMEOUT_MS || 60000));
+// Each active torrent keeps the whole file on the tmpfs, so bound how many
+// exist at once. Episodes are typically ~1.5 GB; two leaves headroom on an
+// 8 GB host while still allowing a prefetched next episode.
+const MAX_ACTIVE_TORRENTS = Math.max(1, Number(process.env.TORRENT_MAX_ACTIVE || 2));
 // WebTorrent writes pieces through an fs chunk store; keep them on the tmpfs
 // mount so a runaway download cannot fill the container's writable layer.
 const DOWNLOAD_DIR = String(process.env.TORRENT_DOWNLOAD_DIR || '/data');
@@ -163,16 +167,20 @@ function touch(session) {
   session.lastAccess = Date.now();
 }
 
+function destroySession(hash, session) {
+  sessions.delete(hash);
+  try {
+    session.torrent.destroy();
+  } catch {
+    // ignore
+  }
+}
+
 function cleanupIdle() {
   const now = Date.now();
   for (const [hash, session] of sessions.entries()) {
     if (now - session.lastAccess < IDLE_TTL_MS) continue;
-    sessions.delete(hash);
-    try {
-      session.torrent.destroy();
-    } catch {
-      // ignore
-    }
+    destroySession(hash, session);
   }
 }
 
@@ -185,11 +193,29 @@ function getOrAddTorrent(magnet) {
     touch(existing);
     return { session: existing, created: false };
   }
+
+  // Bound tmpfs usage: drop the least-recently-used torrent before adding.
+  while (sessions.size >= MAX_ACTIVE_TORRENTS) {
+    let oldestHash = null;
+    let oldest = null;
+    for (const [candidateHash, candidate] of sessions.entries()) {
+      if (!oldest || candidate.lastAccess < oldest.lastAccess) {
+        oldest = candidate;
+        oldestHash = candidateHash;
+      }
+    }
+    if (!oldest) break;
+    destroySession(oldestHash, oldest);
+  }
+
   const session = { magnet, torrent: client.add(magnet), lastAccess: Date.now() };
   // Keep a permanent error listener: after `ready` the metadata listener is
   // removed, and an unhandled torrent 'error' would otherwise crash the process.
+  // A failed torrent is also evicted so the next request retries cleanly
+  // instead of serving a permanently broken session.
   session.torrent.on('error', (err) => {
     console.error(`[torrent-bridge] torrent error: ${err?.message || err}`);
+    if (sessions.get(hash) === session) destroySession(hash, session);
   });
   sessions.set(hash, session);
   return { session, created: true };
@@ -241,14 +267,18 @@ async function handleStream(req, res, url) {
     // A failed magnet must not pin a dead torrent in memory.
     const hash = hashMagnet(magnet);
     const failed = sessions.get(hash);
-    if (failed) {
-      sessions.delete(hash);
-      try { failed.torrent.destroy(); } catch { /* ignore */ }
-    }
+    if (failed) destroySession(hash, failed);
     return sendJson(res, 502, { error: `torrent unavailable: ${err?.message || err}` });
   }
 
   if (!file) {
+    // A ready torrent with no files at all is broken; drop it so the next
+    // request re-handshakes instead of reusing the damaged session.
+    if (!torrent.files || torrent.files.length === 0) {
+      const hash = hashMagnet(magnet);
+      const broken = sessions.get(hash);
+      if (broken) destroySession(hash, broken);
+    }
     return sendJson(res, 404, {
       error: episode > 0
         ? `torrent has multiple video files but none matched episode ${episode}`
@@ -285,7 +315,14 @@ async function handleStream(req, res, url) {
   res.writeHead(range ? 206 : 200, headers);
 
   const stream = file.createReadStream({ start, end });
-  stream.on('error', () => res.destroy());
+  stream.on('error', () => {
+    // A write failure (e.g. tmpfs full) leaves the store unusable; evict it so
+    // the next attempt re-adds the torrent instead of serving corrupt data.
+    const hash = hashMagnet(magnet);
+    const broken = sessions.get(hash);
+    if (broken) destroySession(hash, broken);
+    res.destroy();
+  });
   req.on('close', () => {
     try { stream.destroy(); } catch { /* ignore */ }
   });
