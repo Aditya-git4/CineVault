@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 
 import { parseRssItem, parseRssFeed } from './animetosho/rssClient.mjs';
-import { parseReleaseTitle, rankReleases } from './animetosho/releaseMatcher.mjs';
+import { parseEpisode, parseReleaseTitle, rankReleases } from './animetosho/releaseMatcher.mjs';
 import { AnimeToshoProvider } from './providers/animeToshoProvider.mjs';
 import { PLAYBACK_STATUS } from './types.mjs';
 
@@ -89,6 +89,45 @@ test('parseReleaseTitle treats dual audio as multi and detects batches', () => {
   const batch = parseReleaseTitle('[SubsPlease] Show S2 (01-10) (1080p) [Batch]');
   assert.equal(batch.isBatch, true);
   assert.equal(batch.season, 2);
+});
+
+test('parseEpisode records the span of a batch range', () => {
+  const se = parseEpisode('[ToonsHub] BLEACH Thousand-Year Blood War S01E41-E50 1080p [Batch]');
+  assert.equal(se.season, 1);
+  assert.equal(se.episodeStart, 41);
+  assert.equal(se.episodeEnd, 50);
+  assert.equal(se.isBatch, true);
+
+  const bracket = parseEpisode('[SubsPlease] Sousou no Frieren S2 (01-10) (1080p) [Batch]');
+  assert.equal(bracket.season, 2);
+  assert.equal(bracket.episodeStart, 1);
+  assert.equal(bracket.episodeEnd, 10);
+  assert.equal(bracket.isBatch, true);
+});
+
+test('rankReleases rejects a batch whose range excludes the episode', () => {
+  const batch = {
+    title: '[ToonsHub] BLEACH Thousand-Year Blood War S01E41-E50 1080p [Batch]',
+    ddlHosts: ['gofile'],
+    magnet: 'magnet:?x',
+    parsed: parseReleaseTitle('[ToonsHub] BLEACH Thousand-Year Blood War S01E41-E50 1080p [Batch]')
+  };
+  const request = { title: 'BLEACH Thousand-Year Blood War', season: 1, episode: 1, audioPreference: 'sub' };
+  assert.deepEqual(rankReleases([batch], request), []);
+
+  const inside = rankReleases([batch], { ...request, episode: 45 });
+  assert.equal(inside.length, 1);
+  assert.equal(inside[0].release, batch);
+});
+
+test('rankReleases accepts a bracket batch that contains the episode', () => {
+  const batch = {
+    title: '[SubsPlease] Sousou no Frieren S1 (01-10) (1080p) [Batch]',
+    ddlHosts: ['gofile'],
+    parsed: parseReleaseTitle('[SubsPlease] Sousou no Frieren S1 (01-10) (1080p) [Batch]')
+  };
+  const ranked = rankReleases([batch], { title: 'Sousou no Frieren', season: 1, episode: 5 });
+  assert.equal(ranked.length, 1);
 });
 
 test('rankReleases prefers English dub when dub is requested', () => {

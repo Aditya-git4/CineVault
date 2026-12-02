@@ -126,8 +126,10 @@ export function parseQuality(title = '') {
 export function parseEpisode(title = '') {
   const text = String(title);
 
-  // Batch ranges like (01-10), (01-28), 01~12
-  const batchRange = text.match(/[\[(]\s*(\d{1,4})\s*[-~]\s*(\d{1,4})\s*[\])]/);
+  // Episode ranges: "S01E41-E50", "S2 01-10", "(01-10)", "01~12".
+  const seRange = text.match(/\bS(\d{1,2})\s*E(?:P)?\s*(\d{1,4})\s*[-~]\s*E?(?:P)?\s*(\d{1,4})\b/i);
+  const sDashRange = text.match(/\bS(\d{1,2})\s*[-_. ]\s*(\d{1,4})\s*[-~]\s*(\d{1,4})\b/i);
+  const bracketRange = text.match(/[\[(]\s*(\d{1,4})\s*[-~]\s*(\d{1,4})\s*[\])]/);
   const isBatchWord = /\b(batch|complete|season\s+pack)\b/i.test(text);
 
   let season = 0;
@@ -137,36 +139,61 @@ export function parseEpisode(title = '') {
   if (seasonExplicit) season = Number(seasonExplicit[1]) || 0;
 
   let episode = 0;
-  const se = text.match(/\bS(\d{1,2})\s*E(?:P)?\s*(\d{1,4})\b/i);
-  if (se) {
-    season = Number(se[1]) || season;
-    episode = Number(se[2]) || 0;
-  }
-  if (!episode) {
-    const sDash = text.match(/\bS(\d{1,2})\s*[-_. ]\s*(\d{1,4})\b/i);
-    if (sDash && !/S\d{1,2}E/i.test(text)) {
-      season = Number(sDash[1]) || season;
-      episode = Number(sDash[2]) || 0;
+  let episodeStart = 0;
+  let episodeEnd = 0;
+
+  if (seRange) {
+    season = Number(seRange[1]) || season;
+    episodeStart = Number(seRange[2]) || 0;
+    episodeEnd = Number(seRange[3]) || 0;
+    episode = episodeStart;
+  } else if (sDashRange) {
+    season = Number(sDashRange[1]) || season;
+    episodeStart = Number(sDashRange[2]) || 0;
+    episodeEnd = Number(sDashRange[3]) || 0;
+    episode = episodeStart;
+  } else {
+    const se = text.match(/\bS(\d{1,2})\s*E(?:P)?\s*(\d{1,4})\b/i);
+    if (se) {
+      season = Number(se[1]) || season;
+      episode = Number(se[2]) || 0;
+    }
+    if (!episode) {
+      const sDash = text.match(/\bS(\d{1,2})\s*[-_. ]\s*(\d{1,4})\b/i);
+      if (sDash && !/S\d{1,2}E/i.test(text)) {
+        season = Number(sDash[1]) || season;
+        episode = Number(sDash[2]) || 0;
+      }
+    }
+    if (!episode) {
+      const ep = text.match(/\bE(?:P)?\s*(\d{1,4})\b/i)
+        || text.match(/\bEpisode\s*(\d{1,4})\b/i);
+      if (ep) episode = Number(ep[1]) || 0;
+    }
+    if (!episode) {
+      // "- 05", " - 105 ", trailing "[05]" / "(05)"
+      const dashEp = text.match(/[-–]\s*(\d{1,4})(?=\s*(?:\[|\(|$|\s*[A-Za-z]))/);
+      if (dashEp) episode = Number(dashEp[1]) || 0;
+    }
+    if (!episode) {
+      const bracketEp = text.match(/[\[(]\s*(\d{1,4})\s*[\])]/);
+      if (bracketEp && !bracketRange) episode = Number(bracketEp[1]) || 0;
     }
   }
-  if (!episode) {
-    const ep = text.match(/\bE(?:P)?\s*(\d{1,4})\b/i)
-      || text.match(/\bEpisode\s*(\d{1,4})\b/i);
-    if (ep) episode = Number(ep[1]) || 0;
-  }
-  if (!episode) {
-    // "- 05", " - 105 ", trailing "[05]" / "(05)"
-    const dashEp = text.match(/[-–]\s*(\d{1,4})(?=\s*(?:\[|\(|$|\s*[A-Za-z]))/);
-    if (dashEp) episode = Number(dashEp[1]) || 0;
-  }
-  if (!episode) {
-    const bracketEp = text.match(/[\[(]\s*(\d{1,4})\s*[\])]/);
-    if (bracketEp && !batchRange) episode = Number(bracketEp[1]) || 0;
+
+  // Bare "(01-10)" / "01~12" ranges carry the episode span without S/E markers.
+  if (!episodeStart && bracketRange) {
+    episodeStart = Number(bracketRange[1]) || 0;
+    episodeEnd = Number(bracketRange[2]) || 0;
+    if (!episode) episode = episodeStart;
   }
 
-  const isBatch = Boolean(batchRange || isBatchWord || (season > 0 && episode === 0 && /\bS\d{1,2}\b/i.test(text)));
+  const isBatch = Boolean(
+    seRange || sDashRange || bracketRange || isBatchWord
+    || (season > 0 && episode === 0 && /\bS\d{1,2}\b/i.test(text))
+  );
 
-  return { season, episode, isBatch };
+  return { season, episode, episodeStart, episodeEnd, isBatch };
 }
 
 /**
@@ -203,8 +230,14 @@ export function scoreRelease(release, request = {}) {
 
   if (wantEpisode > 0) {
     if (parsed.isBatch) {
-      // A batch can still contain the episode, but we cannot point at a single
-      // file without torrent file indexing, so treat it as a weak fallback.
+      // A batch can contain the requested episode, but only if its range does.
+      // Without a known range keep it as a weak fallback; with a range that
+      // excludes the episode (e.g. "S01E41-E50" for episode 1) reject it.
+      const start = Number(parsed.episodeStart) || Number(parsed.episode) || 0;
+      const end = Number(parsed.episodeEnd) || start;
+      if (start > 0 && end > 0 && (wantEpisode < start || wantEpisode > end)) {
+        return null;
+      }
     } else if (parsed.episode !== wantEpisode) {
       return null;
     }
