@@ -299,6 +299,35 @@ fun PlayerScreen(
         exoPlayer.trackSelectionParameters = paramsBuilder.build()
     }
 
+    // Dual-audio files often start on the Japanese track. Keep the embedded
+    // track aligned with the requested audio: English for dub, Japanese for sub.
+    LaunchedEffect(audioTracks, state.activeSourceIndex, state.audioPreference, state.isLoading) {
+        if (audioTracks.size < 2) return@LaunchedEffect
+        val source = state.activeSource ?: return@LaunchedEffect
+        if (source.normalizedAudioKind != "multi") return@LaunchedEffect
+        val wantDub = state.audioPreference.equals("dub", ignoreCase = true)
+        val target = if (wantDub) {
+            audioTracks.firstOrNull {
+                it.language.startsWith("en", ignoreCase = true) ||
+                    it.label.contains("english", ignoreCase = true) ||
+                    it.label.contains("dub", ignoreCase = true)
+            }
+        } else {
+            audioTracks.firstOrNull {
+                it.language.startsWith("ja", ignoreCase = true) ||
+                    it.label.contains("japanese", ignoreCase = true) ||
+                    it.label.contains("jpn", ignoreCase = true)
+            } ?: audioTracks.firstOrNull()
+        } ?: return@LaunchedEffect
+        if (target.selected) return@LaunchedEffect
+        val group = currentTracksSnapshot.groups.getOrNull(target.groupIndex) ?: return@LaunchedEffect
+        val override = TrackSelectionOverride(group.mediaTrackGroup, target.trackIndex)
+        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+            .buildUpon()
+            .setOverrideForType(override)
+            .build()
+    }
+
     // Pause cleanly & save progress when app goes to background (allow smooth PiP on ON_PAUSE)
     DisposableEffect(lifecycleOwner, exoPlayer, activity) {
         val observer = LifecycleEventObserver { _, event ->
@@ -906,14 +935,14 @@ fun PlayerScreen(
                 PlayerSheet.QUALITY -> {
                     val sources = state.playableSources
                     Text(
-                        text = "Stream Quality",
+                        text = "Sources",
                         style = MaterialTheme.typography.titleLarge,
                         color = MaterialTheme.colorScheme.onSurface,
                         modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp)
                     )
                     if (sources.isEmpty()) {
                         Text(
-                            text = "No alternative resolutions reported by MovieBox.",
+                            text = "No alternative sources reported.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(20.dp)
@@ -930,8 +959,17 @@ fun PlayerScreen(
                                         )
                                     },
                                     supportingContent = {
-                                        val meta = listOf(src.format.label, src.codec, src.sizeLabel)
+                                        // Provider + audio make two same-quality sources
+                                        // distinguishable (e.g. "Nyaa • English Dub").
+                                        val meta = listOf(
+                                            src.providerName,
+                                            src.audioDisplayLabel,
+                                            src.format.label,
+                                            src.codec,
+                                            src.sizeLabel
+                                        )
                                             .filter { it.isNotBlank() }
+                                            .distinct()
                                             .joinToString(" • ")
                                         if (meta.isNotBlank()) Text(meta)
                                     },

@@ -63,6 +63,7 @@ data class PlaybackSource(
     val format: StreamFormat = StreamFormat.UNKNOWN,
     val codec: String = "",
     val language: String = "",
+    val audioKind: String = "",
     val sizeLabel: String = "",
     val headers: Map<String, String> = emptyMap(),
     val streamId: String = "",
@@ -72,6 +73,29 @@ data class PlaybackSource(
     val introSkipStartMs: Long = 0L,
     val introSkipEndMs: Long = 0L
 ) {
+    /** dub | sub | multi | "" — derived from the label when the API omits it. */
+    val normalizedAudioKind: String
+        get() {
+            val explicit = audioKind.trim().lowercase()
+            if (explicit == "dub" || explicit == "sub" || explicit == "multi") return explicit
+            val text = language.lowercase()
+            return when {
+                text.contains("dual") || text.contains("multi audio") -> "multi"
+                text.contains("dub") -> "dub"
+                text.contains("sub") -> "sub"
+                else -> ""
+            }
+        }
+
+    /** Human label for the source picker, e.g. "English Dub". */
+    val audioDisplayLabel: String
+        get() = when (normalizedAudioKind) {
+            "dub" -> "English Dub"
+            "multi" -> "Dual Audio"
+            "sub" -> "Japanese (Sub)"
+            else -> language
+        }
+
     val isPlayableByMedia3: Boolean
         get() = url.isNotBlank() && format.supportedByMedia3 && !isDrmProtected
 

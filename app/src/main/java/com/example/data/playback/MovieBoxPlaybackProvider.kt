@@ -836,6 +836,7 @@ class MovieBoxPlaybackProvider(
                 val mimeHint = firstString(obj, "mimeType", "mime_type", "contentType")
                 val codec = firstString(obj, "codec", "codecName", "videoCodec")
                 val lang = firstString(obj, "audioLanguage", "language", "lang", "dub")
+                val audioKindRaw = firstString(obj, "audioKind", "audio_kind")
                 val size = firstString(obj, "sizeLabel", "size", "sizeText")
                 val streamId = firstString(obj, "streamId", "id", "stream_id")
                 val srcProvider = firstString(obj, "provider").ifBlank { bundleProvider }
@@ -869,6 +870,7 @@ class MovieBoxPlaybackProvider(
                         format = StreamFormat.detect(absUrl, formatHint, mimeHint),
                         codec = codec,
                         language = lang,
+                        audioKind = normalizeAudioKind(audioKindRaw.ifBlank { lang }),
                         sizeLabel = size,
                         headers = itemHeaders,
                         streamId = streamId,
@@ -887,6 +889,8 @@ class MovieBoxPlaybackProvider(
             val absDirect = resolveAbsoluteUrl(directUrl, baseUrl)
             if (sources.none { it.url == absDirect }) {
                 val rawQ = firstString(container, "quality", "resolution").ifBlank { "Auto" }
+                val directLang = firstString(container, "audioLanguage", "language", "lang")
+                val directAudioKind = firstString(container, "audioKind", "audio_kind")
                 sources.add(
                     PlaybackSource(
                         url = absDirect,
@@ -894,6 +898,8 @@ class MovieBoxPlaybackProvider(
                         heightPx = extractHeightFromLabel(rawQ),
                         format = StreamFormat.detect(absDirect, firstString(container, "format", "type")),
                         codec = firstString(container, "codec"),
+                        language = directLang,
+                        audioKind = normalizeAudioKind(directAudioKind.ifBlank { directLang }),
                         headers = mergedGlobalHeaders,
                         isDrmProtected = container.bool("drm", false) || container.bool("isDrmProtected", false),
                         providerName = bundleProvider
@@ -1353,6 +1359,22 @@ class MovieBoxPlaybackProvider(
             clean.contains("480") -> "480p"
             clean.contains("360") -> "360p"
             else -> clean.ifBlank { "Auto" }
+        }
+    }
+
+    /**
+     * Backend sources already send `audioKind`; older/other provider payloads
+     * only carry a label such as "English Dub" or "Dual Audio (Dub + Sub)".
+     * Normalising here lets the player pick and label audio reliably.
+     */
+    private fun normalizeAudioKind(raw: String): String {
+        val text = raw.trim().lowercase(Locale.US)
+        return when {
+            text.isBlank() -> ""
+            text.contains("dual") || Regex("\\bmulti\\b").containsMatchIn(text) -> "multi"
+            text.contains("dub") -> "dub"
+            text.contains("sub") -> "sub"
+            else -> ""
         }
     }
 

@@ -167,6 +167,11 @@ class PlayerViewModel(
 
             // Use audioPreference from parameter, falling back to persisted preference
             val effectiveAudioPref = audioPreference ?: cfg.preferredAudio
+            // Persist an explicit choice so a fresh player instance (Continue
+            // Watching, next app launch) keeps dub instead of reverting to sub.
+            if (audioPreference != null && !audioPreference.equals(cfg.preferredAudio, ignoreCase = true)) {
+                serverConfigRepository.updatePlaybackPreferences(preferredAudio = audioPreference)
+            }
 
             // Explicit authorized diagnostic HLS sample mode (only triggered from Server screen diagnostic button)
             if (canonicalMediaId == DIAGNOSTIC_SAMPLE_MEDIA_ID) {
@@ -426,6 +431,36 @@ class PlayerViewModel(
         if (targetLangId.isBlank()) return
         // Determine audio preference from the selected language option
         val audioPref = if (option.isDub) "dub" else "sub"
+
+        // The bundle already contains a playable source for this audio kind
+        // (Nyaa/AnimeTosho return one source per kind). Switch locally instead
+        // of paying for another network resolve. MovieBox language editions
+        // carry a subjectId and must still be resolved server-side.
+        val localIndex = if (option.subjectId.isBlank()) {
+            findLocalSourceIndexForAudio(state.playableSources, audioPref, cachedConfig.preferredQuality)
+        } else {
+            null
+        }
+        if (localIndex != null) {
+            val source = state.playableSources[localIndex]
+            val playbackUrl = playbackRepository.applyRoutingMode(source, cachedConfig, state.routingMode)
+            _uiState.value = state.copy(
+                activeSourceIndex = localIndex,
+                activePlaybackUrl = playbackUrl,
+                activeMimeType = if (state.routingMode == StreamRoutingMode.DIRECT) source.format.mimeType else null,
+                activeHeaders = buildHeaders(source, cachedConfig),
+                resumePositionMs = currentPositionMs.coerceAtLeast(0L),
+                activeLanguageSubjectId = targetLangId,
+                activeProviderLabel = source.providerName.ifBlank { state.activeProviderLabel },
+                audioPreference = audioPref,
+                error = null
+            )
+            viewModelScope.launch {
+                serverConfigRepository.updatePlaybackPreferences(preferredAudio = audioPref)
+            }
+            return
+        }
+
         loadStream(
             canonicalMediaId = state.canonicalMediaId,
             movieboxSubjectId = state.movieboxSubjectId,
@@ -446,6 +481,41 @@ class PlayerViewModel(
         viewModelScope.launch {
             serverConfigRepository.updatePlaybackPreferences(preferredAudio = audioPref)
         }
+    }
+
+    /**
+     * Index of an already-resolved source carrying the requested audio kind,
+     * preferring an explicit dub/sub over a dual-audio file.
+     */
+    private fun findLocalSourceIndexForAudio(
+        sources: List<PlaybackSource>,
+        audioPreference: String,
+        preferredQuality: String
+    ): Int? {
+        if (sources.isEmpty()) return null
+        val wantDub = audioPreference.equals("dub", ignoreCase = true)
+        val wantKind = if (wantDub) "dub" else "sub"
+        val matching = sources.indices.filter { idx ->
+            val kind = sources[idx].normalizedAudioKind
+            if (wantDub) kind == "dub" || kind == "multi" else kind == "sub" || kind == "multi"
+        }
+        if (matching.isEmpty()) return null
+
+        // Prefer the exact audio kind; dual-audio is a fallback that the
+        // player can switch to the right embedded track.
+        val exact = matching.filter { sources[it].normalizedAudioKind == wantKind }
+        val pool = exact.ifEmpty { matching }
+
+        if (preferredQuality.equals("AUTO", ignoreCase = true)) return pool.first()
+        val exactQuality = pool.firstOrNull {
+            sources[it].qualityLabel.equals(preferredQuality, ignoreCase = true)
+        }
+        if (exactQuality != null) return exactQuality
+        val targetHeight = preferredQuality.filter { it.isDigit() }.toIntOrNull()
+        if (targetHeight != null) {
+            return pool.minByOrNull { idx -> kotlin.math.abs(sources[idx].heightPx - targetHeight) }
+        }
+        return pool.first()
     }
 
     fun selectRoutingMode(mode: StreamRoutingMode, currentPositionMs: Long) {
@@ -623,12 +693,17 @@ class PlayerViewModel(
         // preference never silently selects a sub-only source.
         val wantDub = audioPreference.equals("dub", ignoreCase = true)
         val audioMatchedIndices = sources.indices.filter { idx ->
-            val language = sources[idx].language.lowercase()
-            val isMulti = language.contains("dual") || language.contains("multi")
-            if (wantDub) {
-                language.contains("dub") || isMulti
+            val kind = sources[idx].normalizedAudioKind
+            if (kind.isNotBlank()) {
+                if (wantDub) kind == "dub" || kind == "multi" else kind != "dub"
             } else {
-                language.contains("sub") || isMulti || !language.contains("dub")
+                val language = sources[idx].language.lowercase()
+                val isMulti = language.contains("dual") || language.contains("multi")
+                if (wantDub) {
+                    language.contains("dub") || isMulti
+                } else {
+                    language.contains("sub") || isMulti || !language.contains("dub")
+                }
             }
         }
         val candidateIndices = audioMatchedIndices.ifEmpty { sources.indices.toList() }
