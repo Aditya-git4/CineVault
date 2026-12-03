@@ -11,6 +11,7 @@ import { AniWorldProvider } from './playback/providers/aniWorldProvider.mjs';
 import { AnimeToshoProvider } from './playback/providers/animeToshoProvider.mjs';
 import { AnimePaheProvider } from './playback/providers/animePaheProvider.mjs';
 import { NyaaProvider } from './playback/providers/nyaaProvider.mjs';
+import { TorrentioProvider } from './playback/providers/torrentioProvider.mjs';
 import { EpisodeNumbering } from './playback/episodeNumbering.mjs';
 import { TuiProvider } from './playback/providers/tuiProvider.mjs';
 import { JellyfinProvider } from './playback/providers/jellyfinProvider.mjs';
@@ -189,6 +190,18 @@ function extractHintsFromQuery(searchParams) {
   };
 }
 
+/**
+ * `audio` is `sub`/`dub` for anime and `hi`/`en`/`dual`/`auto` for
+ * movies/series. Unknown values fall back to the historical `sub` default.
+ */
+function normalizeAudioPreference(raw) {
+  const value = String(raw || '').trim().toLowerCase();
+  if (value === 'multi') return 'dual';
+  if (['sub', 'dub', 'dual', 'auto'].includes(value)) return value;
+  if (/^[a-z]{2}$/.test(value)) return value;
+  return 'sub';
+}
+
 export async function createCineVaultBackend(options = {}) {
   const env = options.env || process.env;
   const databaseId = (options.databaseId || env.FIRESTORE_DATABASE_ID || DEFAULT_DATABASE_ID).trim();
@@ -362,6 +375,24 @@ export async function createCineVaultBackend(options = {}) {
       maxCandidates: Number(env.NYAA_MAX_CANDIDATES || 2),
       minSeeders: Number(env.NYAA_MIN_SEEDERS || 1),
       numbering: episodeNumbering,
+      fetchImpl: options.fetchImpl
+    }),
+    new TorrentioProvider({
+      baseUrl: env.TORRENTIO_BASE_URL || 'https://torrentio.strem.fun',
+      // Movies/series aggregator over ThePirateBay/YTS/1337x/RARBG/EZTV.
+      // On by default when the torrent bridge is configured; opt out with
+      // TORRENTIO_ENABLED=false. Anime stays with AnimeTosho/Nyaa.
+      enabled: String(env.TORRENTIO_ENABLED ?? 'true').toLowerCase() !== 'false',
+      torrentBridgeBaseUrl: env.TORRENT_BRIDGE_BASE_URL || '',
+      torrentBridgeToken: env.TORRENT_BRIDGE_INTERNAL_TOKEN || '',
+      tmdbApiKey: env.TMDB_API_KEY || '',
+      tmdbReadToken: env.TMDB_READ_TOKEN || '',
+      timeoutMs: Number(env.TORRENTIO_TIMEOUT_MS || 15000),
+      maxSources: Number(env.TORRENTIO_MAX_SOURCES || 8),
+      minSeeders: Number(env.TORRENTIO_MIN_SEEDERS || 1),
+      maxSizeMb: Number(env.TORRENTIO_MAX_SIZE_MB || 2800),
+      qualities: String(env.TORRENTIO_QUALITIES || '720p,1080p')
+        .split(',').map((value) => value.trim()).filter(Boolean),
       fetchImpl: options.fetchImpl
     }),
     new TuiProvider({
@@ -740,7 +771,7 @@ export async function createCineVaultBackend(options = {}) {
           releaseDate: url.searchParams.get('releaseDate') || '',
           status: url.searchParams.get('status') || '',
           mediaType: url.searchParams.get('mediaType') || 'MOVIE',
-          audioPreference: (url.searchParams.get('audio') || 'sub').toLowerCase() === 'dub' ? 'dub' : 'sub',
+          audioPreference: normalizeAudioPreference(url.searchParams.get('audio')),
           hints: extractHintsFromQuery(url.searchParams)
         });
         return sendJson(res, 200, playbackRelay.wrapOutcome(result, playbackRelay.resolveOrigin(req)), corsHeaders);
@@ -778,7 +809,7 @@ export async function createCineVaultBackend(options = {}) {
         if (!mediaId) return sendJson(res, 400, { error: 'mediaId is required.' }, corsHeaders);
         const season = Math.max(0, Number(url.searchParams.get('season') || 0));
         const episode = Math.max(0, Number(url.searchParams.get('episode') || 0));
-        const audioPreference = (url.searchParams.get('audio') || 'sub').toLowerCase() === 'dub' ? 'dub' : 'sub';
+        const audioPreference = normalizeAudioPreference(url.searchParams.get('audio'));
         const languageId = url.searchParams.get('lang') || '';
         const mediaType = (url.searchParams.get('mediaType') || 'MOVIE').toUpperCase();
 

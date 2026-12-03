@@ -33,6 +33,7 @@ class ServerConfigRepository internal constructor(
         val PREFERRED_SPEED = floatPreferencesKey("preferred_speed")
         val PREFERRED_SUBTITLE_LANG = stringPreferencesKey("preferred_subtitle_lang")
         val PREFERRED_AUDIO = stringPreferencesKey("preferred_audio")
+        val PREFERRED_AUDIO_LANGUAGE = stringPreferencesKey("preferred_audio_language")
         val HOME_PATH = stringPreferencesKey("ep_home_path")
         val SEARCH_PATH = stringPreferencesKey("ep_search_path")
         val DETAIL_PATH = stringPreferencesKey("ep_detail_path")
@@ -61,6 +62,7 @@ class ServerConfigRepository internal constructor(
             preferredSpeed = prefs[Keys.PREFERRED_SPEED] ?: 1.0f,
             preferredSubtitleLang = prefs[Keys.PREFERRED_SUBTITLE_LANG] ?: "English",
             preferredAudio = prefs[Keys.PREFERRED_AUDIO] ?: "sub",
+            preferredAudioLanguage = prefs[Keys.PREFERRED_AUDIO_LANGUAGE] ?: "auto",
             endpoints = EndpointPaths(
                 homePath = prefs[Keys.HOME_PATH]?.ifBlank { "/home" } ?: "/home",
                 searchPath = prefs[Keys.SEARCH_PATH]?.ifBlank { "/search" } ?: "/search",
@@ -109,6 +111,7 @@ class ServerConfigRepository internal constructor(
         preferredSpeed: Float? = null,
         preferredSubtitleLang: String? = null,
         preferredAudio: String? = null,
+        preferredAudioLanguage: String? = null,
         routingMode: StreamRoutingMode? = null
     ) {
         dataStore.edit { prefs ->
@@ -116,6 +119,7 @@ class ServerConfigRepository internal constructor(
             preferredSpeed?.let { prefs[Keys.PREFERRED_SPEED] = it.coerceIn(0.5f, 2.0f) }
             preferredSubtitleLang?.let { prefs[Keys.PREFERRED_SUBTITLE_LANG] = it }
             preferredAudio?.let { prefs[Keys.PREFERRED_AUDIO] = it }
+            preferredAudioLanguage?.let { prefs[Keys.PREFERRED_AUDIO_LANGUAGE] = it }
             routingMode?.let { prefs[Keys.ROUTING_MODE] = it.key }
         }
     }

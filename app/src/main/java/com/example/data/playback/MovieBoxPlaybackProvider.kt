@@ -837,6 +837,9 @@ class MovieBoxPlaybackProvider(
                 val codec = firstString(obj, "codec", "codecName", "videoCodec")
                 val lang = firstString(obj, "audioLanguage", "language", "lang", "dub")
                 val audioKindRaw = firstString(obj, "audioKind", "audio_kind")
+                val audioLanguageCodes = obj.arr("audioLanguages")
+                    ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.takeIf { code -> code.isNotBlank() } }
+                    .orEmpty()
                 val size = firstString(obj, "sizeLabel", "size", "sizeText")
                 val streamId = firstString(obj, "streamId", "id", "stream_id")
                 val srcProvider = firstString(obj, "provider").ifBlank { bundleProvider }
@@ -871,6 +874,7 @@ class MovieBoxPlaybackProvider(
                         codec = codec,
                         language = lang,
                         audioKind = normalizeAudioKind(audioKindRaw.ifBlank { lang }),
+                        audioLanguages = audioLanguageCodes,
                         sizeLabel = size,
                         headers = itemHeaders,
                         streamId = streamId,
@@ -891,6 +895,9 @@ class MovieBoxPlaybackProvider(
                 val rawQ = firstString(container, "quality", "resolution").ifBlank { "Auto" }
                 val directLang = firstString(container, "audioLanguage", "language", "lang")
                 val directAudioKind = firstString(container, "audioKind", "audio_kind")
+                val directAudioCodes = container.arr("audioLanguages")
+                    ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.takeIf { code -> code.isNotBlank() } }
+                    .orEmpty()
                 sources.add(
                     PlaybackSource(
                         url = absDirect,
@@ -900,6 +907,7 @@ class MovieBoxPlaybackProvider(
                         codec = firstString(container, "codec"),
                         language = directLang,
                         audioKind = normalizeAudioKind(directAudioKind.ifBlank { directLang }),
+                        audioLanguages = directAudioCodes,
                         headers = mergedGlobalHeaders,
                         isDrmProtected = container.bool("drm", false) || container.bool("isDrmProtected", false),
                         providerName = bundleProvider
@@ -1121,7 +1129,13 @@ class MovieBoxPlaybackProvider(
                 .ifBlank { bundle?.bestQualityLabel.orEmpty() },
             availableQualities = qualities.ifEmpty { bundle?.playableSources?.map { it.qualityLabel }?.distinct().orEmpty() },
             availableLanguages = languages,
-            audioLanguages = audioLangs.ifEmpty { bundle?.playableSources?.mapNotNull { it.language.takeIf(String::isNotBlank) }?.distinct().orEmpty() },
+            audioLanguages = audioLangs.ifEmpty {
+                bundle?.playableSources
+                    ?.flatMap { src -> src.audioLanguages.ifEmpty { listOf(src.language) } }
+                    ?.filter { it.isNotBlank() }
+                    ?.distinct()
+                    .orEmpty()
+            },
             subtitleLanguages = subtitleLangs.ifEmpty { bundle?.subtitles?.map { it.label }?.distinct().orEmpty() },
             matchedTitle = root.str("matchedTitle"),
             message = root.str("message"),

@@ -207,6 +207,7 @@ export class PlaybackRelay {
       else if (/^animetosho:/i.test(id) && /torrent/i.test(id)) route = 'torrent';
       else if (/^animetosho:/i.test(id)) route = 'animetosho';
       else if (/^nyaa:/i.test(id) && /torrent/i.test(id)) route = 'torrent';
+      else if (/^torrentio:/i.test(id) && /torrent/i.test(id)) route = 'torrent';
       else if (/^animepahe:/i.test(id) || /^kickassanime:/i.test(id)) route = 'web';
       if (!route) return source;
       // Keep resolver-supplied request headers (Referer/Cookie) for DDL hosts

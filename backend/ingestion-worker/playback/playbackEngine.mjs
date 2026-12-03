@@ -8,8 +8,55 @@
  * - Strict normalization, DRM rejection, and zero fabricated streams.
  */
 
-import { PLAYBACK_STATUS } from './types.mjs';
+import { PLAYBACK_STATUS, languageLabel } from './types.mjs';
 import { isUnreleased } from './mediaIdMatcher.mjs';
+
+const LANGUAGE_PREFERENCES = new Set([
+  'hi', 'en', 'ta', 'te', 'ml', 'kn', 'bn', 'mr', 'pa', 'gu', 'ur',
+  'ja', 'ko', 'zh', 'es', 'fr', 'de', 'ru', 'ar', 'pt', 'it'
+]);
+
+/**
+ * Playback preferences are either audio kinds for anime (`sub`/`dub`) or an
+ * actual language for movies/series (`hi`, `en`, ...). `auto` lets the
+ * provider's own ranking (usually the original language) decide.
+ */
+export function normalizeAudioPreference(raw = '') {
+  const value = String(raw || '').trim().toLowerCase();
+  if (!value) return 'sub';
+  if (value === 'multi') return 'dual';
+  if (value === 'dub' || value === 'sub' || value === 'dual' || value === 'auto') return value;
+  return LANGUAGE_PREFERENCES.has(value) ? value : 'sub';
+}
+
+function isLanguagePreference(preference = '') {
+  return LANGUAGE_PREFERENCES.has(String(preference || '').toLowerCase());
+}
+
+function sourceHasLanguage(source, code) {
+  const target = String(code || '').toLowerCase();
+  if (!target) return false;
+  const languages = Array.isArray(source?.audioLanguages)
+    ? source.audioLanguages.map((value) => String(value).toLowerCase())
+    : [];
+  return languages.includes(target);
+}
+
+function sourceIsMultiAudio(source) {
+  const kind = String(source?.audioKind || '').toLowerCase();
+  const languages = Array.isArray(source?.audioLanguages) ? source.audioLanguages : [];
+  return kind === 'multi' || languages.length > 1;
+}
+
+/** Human label for skip messages ("Hindi" instead of "hi"). */
+function preferenceLabel(preference = '') {
+  if (preference === 'dub') return 'dub';
+  if (preference === 'sub') return 'sub';
+  if (preference === 'dual') return 'dual audio';
+  if (preference === 'auto') return 'the default audio';
+  if (isLanguagePreference(preference)) return languageLabel(preference);
+  return 'the requested audio';
+}
 
 /**
  * When the user wants a dub, consult dub-capable providers first so their
@@ -26,12 +73,27 @@ function orderProvidersForAudio(providers, audioPreference) {
 }
 
 /**
- * Stable-rank merged sources so the requested audio kind comes first.
- * `multi` (dual-audio) satisfies either preference; `original` is a fallback.
+ * Stable-rank merged sources so the requested audio comes first.
+ * - `dub`/`sub` (anime): exact kind first, then `multi`, then `original`.
+ * - language (`hi`, `en`, ...): a source carrying that language wins, then a
+ *   multi-audio release, then everything else.
  */
 export function rankSourcesByAudio(sources = [], audioPreference = 'sub') {
-  const want = String(audioPreference || '').toLowerCase() === 'dub' ? 'dub' : 'sub';
+  const want = normalizeAudioPreference(audioPreference);
   const rank = (source) => {
+    if (isLanguagePreference(want)) {
+      const languages = Array.isArray(source?.audioLanguages)
+        ? source.audioLanguages.map((value) => String(value).toLowerCase())
+        : [];
+      // A dedicated release in the requested language beats a multi-audio file
+      // (which may start on another track), and both beat every other source.
+      if (languages.length === 1 && languages[0] === want) return 0;
+      if (languages.includes(want)) return 1;
+      if (sourceIsMultiAudio(source)) return 2;
+      return 3;
+    }
+    if (want === 'dual') return sourceIsMultiAudio(source) ? 0 : 2;
+    if (want === 'auto') return 0;
     const kind = String(source?.audioKind || '').toLowerCase();
     if (kind === want) return 0;
     if (kind === 'multi') return 1;
@@ -42,7 +104,12 @@ export function rankSourcesByAudio(sources = [], audioPreference = 'sub') {
 }
 
 function audioPreferenceSatisfied(sources = [], audioPreference = 'sub') {
-  const want = String(audioPreference || '').toLowerCase() === 'dub' ? 'dub' : 'sub';
+  const want = normalizeAudioPreference(audioPreference);
+  if (want === 'auto') return sources.length > 0;
+  if (isLanguagePreference(want)) {
+    return sources.some((source) => sourceHasLanguage(source, want) || sourceIsMultiAudio(source));
+  }
+  if (want === 'dual') return sources.some(sourceIsMultiAudio);
   return sources.some((source) => {
     const kind = String(source?.audioKind || '').toLowerCase();
     return kind === want || kind === 'multi';
@@ -57,7 +124,14 @@ function audioPreferenceSatisfied(sources = [], audioPreference = 'sub') {
  * (a multi file does contain dub audio).
  */
 function audioPreferenceStrictlySatisfied(sources = [], audioPreference = 'sub') {
-  const want = String(audioPreference || '').toLowerCase() === 'dub' ? 'dub' : 'sub';
+  const want = normalizeAudioPreference(audioPreference);
+  if (want === 'auto') return sources.length > 0;
+  if (isLanguagePreference(want)) {
+    // A source explicitly advertising the language, or a dual-audio source
+    // whose listed languages include it, is genuinely playable.
+    return sources.some((source) => sourceHasLanguage(source, want));
+  }
+  if (want === 'dual') return sources.some(sourceIsMultiAudio);
   return sources.some((source) => {
     const kind = String(source?.audioKind || '').toLowerCase();
     if (want === 'dub') return kind === 'dub';
@@ -84,7 +158,7 @@ function buildResultCacheKey({
     String(mediaType || 'MOVIE').toUpperCase(),
     Number(season) || 0,
     Number(episode) || 0,
-    String(audioPreference || 'sub').toLowerCase() === 'dub' ? 'dub' : 'sub',
+    normalizeAudioPreference(audioPreference),
     String(languageId || ''),
     String(title || ''),
     String(originalTitle || ''),
@@ -160,7 +234,7 @@ export class PlaybackEngine {
   }
 
   skipStatus(provider, audioPreference) {
-    const want = String(audioPreference || '').toLowerCase() === 'dub' ? 'dub' : 'sub';
+    const want = preferenceLabel(normalizeAudioPreference(audioPreference));
     return {
       provider: provider.id,
       name: provider.displayName,
@@ -171,6 +245,43 @@ export class PlaybackEngine {
         ? `${provider.displayName} skipped: existing sources already provide ${want}.`
         : `${provider.displayName} skipped: an existing non-torrent source already provides ${want}.`
     };
+  }
+
+  /**
+   * Language options for movie/series providers that only attach language data
+   * to their sources. Anime providers already return dub/sub options, so their
+   * declared list is preserved.
+   */
+  buildLanguageOptions(sources = [], declared = []) {
+    const byId = new Map();
+    for (const option of Array.isArray(declared) ? declared : []) {
+      if (option && option.id && !byId.has(String(option.id).toLowerCase())) {
+        byId.set(String(option.id).toLowerCase(), option);
+      }
+    }
+    const codes = new Set();
+    let hasUnknownMulti = false;
+    for (const source of sources) {
+      const languages = Array.isArray(source?.audioLanguages) ? source.audioLanguages : [];
+      for (const code of languages) {
+        if (code) codes.add(String(code).toLowerCase());
+      }
+      if (languages.length === 0 && String(source?.audioKind || '').toLowerCase() === 'multi') {
+        hasUnknownMulti = true;
+      }
+    }
+    for (const code of codes) {
+      if (byId.has(code)) continue;
+      byId.set(code, {
+        id: code,
+        label: languageLabel(code),
+        languageCode: code
+      });
+    }
+    if (hasUnknownMulti && !byId.has('multi') && codes.size === 0) {
+      byId.set('multi', { id: 'multi', label: 'Multi Audio', languageCode: 'multi' });
+    }
+    return [...byId.values()];
   }
 
   mergeDeduplicatedSources({
@@ -209,6 +320,7 @@ export class PlaybackEngine {
     hints = {}
   }) {
     const normType = String(mediaType || 'MOVIE').toUpperCase();
+    const requestedAudio = normalizeAudioPreference(audioPreference);
 
     // 1. Unreleased check short-circuits immediately
     if (isUnreleased({ releaseDate, releaseYear, status })) {
@@ -227,7 +339,7 @@ export class PlaybackEngine {
       };
     }
 
-    const activeProviders = orderProvidersForAudio(this.getEnabledProvidersForType(normType), audioPreference);
+    const activeProviders = orderProvidersForAudio(this.getEnabledProvidersForType(normType), requestedAudio);
     if (activeProviders.length === 0) {
       return {
         mediaId,
@@ -279,8 +391,8 @@ export class PlaybackEngine {
 
     for (const provider of activeProviders) {
       try {
-        if (this.shouldSkipProvider(provider, collectedSources, audioPreference)) {
-          providerStatuses.push(this.skipStatus(provider, audioPreference));
+        if (this.shouldSkipProvider(provider, collectedSources, requestedAudio)) {
+          providerStatuses.push(this.skipStatus(provider, requestedAudio));
           continue;
         }
         const match = await provider.matchMedia(target, knownIds);
@@ -308,9 +420,10 @@ export class PlaybackEngine {
 
         const resolved = await provider.resolveSources({
           externalId: match.externalId,
+          mediaType: normType,
           season: probeSeason,
           episode: probeEpisode,
-          audioPreference,
+          audioPreference: requestedAudio,
           excludeMovieBox: provider.providerCode === 'TUI' && primaryMovieBoxSucceeded
         });
 
@@ -358,16 +471,20 @@ export class PlaybackEngine {
     }
 
     if (aggregatedSources.length > 0) {
-      const rankedSources = rankSourcesByAudio(aggregatedSources, audioPreference);
-      const requestedAudio = String(audioPreference || '').toLowerCase() === 'dub' ? 'dub' : 'sub';
+      const rankedSources = rankSourcesByAudio(aggregatedSources, requestedAudio);
       const qualities = Array.from(new Set(rankedSources.map((s) => s.quality)));
       const audioLanguages = Array.from(new Set(rankedSources.map((s) => s.audioLanguage).filter(Boolean)));
       const subtitleLanguages = Array.from(new Set(aggregatedSubtitles.map((s) => s.label).filter(Boolean)));
-      // Collect languages from all providers that returned them
-      const allLanguages = providerStatuses
-        .flatMap(ps => ps.languages || [])
-        .filter((l, i, arr) => arr.findIndex(x => x.id === l.id) === i);
-      const activeLanguageId = providerStatuses.find(ps => ps.languages?.length > 0)?.activeLanguageId || '';
+      // Collect languages from all providers that returned them, then fill in
+      // anything only encoded on the sources (movie/series providers).
+      const declaredLanguages = providerStatuses.flatMap(ps => ps.languages || []);
+      const allLanguages = this.buildLanguageOptions(rankedSources, declaredLanguages);
+      const requestedLanguageOption = allLanguages.find((option) => option.id === requestedAudio);
+      const providerActiveLanguageId = providerStatuses.find(ps => ps.languages?.length > 0)?.activeLanguageId || '';
+      const activeLanguageId = requestedLanguageOption?.id
+        || providerActiveLanguageId
+        || allLanguages[0]?.id
+        || '';
       return {
         mediaId,
         canonicalMediaId: mediaId,
@@ -383,7 +500,7 @@ export class PlaybackEngine {
         availableLanguages: allLanguages,
         activeLanguageId,
         requestedAudio,
-        requestedAudioAvailable: audioPreferenceSatisfied(rankedSources, audioPreference),
+        requestedAudioAvailable: audioPreferenceSatisfied(rankedSources, requestedAudio),
         sources: rankedSources,
         streams: rankedSources, // compatibility alias
         subtitles: aggregatedSubtitles,
@@ -455,7 +572,8 @@ export class PlaybackEngine {
     }
 
     const normType = String(mediaType || 'MOVIE').toUpperCase();
-    const activeProviders = orderProvidersForAudio(this.getEnabledProvidersForType(normType), audioPreference);
+    const requestedAudio = normalizeAudioPreference(audioPreference);
+    const activeProviders = orderProvidersForAudio(this.getEnabledProvidersForType(normType), requestedAudio);
     if (activeProviders.length === 0) {
       return {
         mediaId,
@@ -481,8 +599,8 @@ export class PlaybackEngine {
 
     for (const provider of activeProviders) {
       try {
-        if (this.shouldSkipProvider(provider, collectedSources, audioPreference)) {
-          providerStatuses.push(this.skipStatus(provider, audioPreference));
+        if (this.shouldSkipProvider(provider, collectedSources, requestedAudio)) {
+          providerStatuses.push(this.skipStatus(provider, requestedAudio));
           continue;
         }
         const match = await provider.matchMedia(target, knownIds);
@@ -492,9 +610,10 @@ export class PlaybackEngine {
         }
         const resolved = await provider.resolveSources({
           externalId: match.externalId,
+          mediaType: normType,
           season,
           episode,
-          audioPreference,
+          audioPreference: requestedAudio,
           languageId,
           excludeMovieBox: provider.providerCode === 'TUI' && primaryMovieBoxSucceeded
         });
@@ -536,13 +655,17 @@ export class PlaybackEngine {
     }
 
     if (allSources.length > 0) {
-      const rankedSources = rankSourcesByAudio(allSources, audioPreference);
-      const requestedAudio = String(audioPreference || '').toLowerCase() === 'dub' ? 'dub' : 'sub';
-      // Collect languages from all providers that returned them
-      const allLanguages = providerStatuses
-        .flatMap(ps => ps.languages || [])
-        .filter((l, i, arr) => arr.findIndex(x => x.id === l.id) === i);
-      const activeLanguageId = providerStatuses.find(ps => ps.languages?.length > 0)?.activeLanguageId || '';
+      const rankedSources = rankSourcesByAudio(allSources, requestedAudio);
+      // Collect languages from all providers that returned them, then fill in
+      // anything only encoded on the sources (movie/series providers).
+      const declaredLanguages = providerStatuses.flatMap(ps => ps.languages || []);
+      const allLanguages = this.buildLanguageOptions(rankedSources, declaredLanguages);
+      const requestedLanguageOption = allLanguages.find((option) => option.id === requestedAudio);
+      const providerActiveLanguageId = providerStatuses.find(ps => ps.languages?.length > 0)?.activeLanguageId || '';
+      const activeLanguageId = requestedLanguageOption?.id
+        || providerActiveLanguageId
+        || allLanguages[0]?.id
+        || '';
       const result = {
         mediaId,
         status: PLAYBACK_STATUS.AVAILABLE,
@@ -550,7 +673,7 @@ export class PlaybackEngine {
         provider: primaryProvider,
         movieboxSubjectId: knownIds.movieboxId || '',
         requestedAudio,
-        requestedAudioAvailable: audioPreferenceSatisfied(rankedSources, audioPreference),
+        requestedAudioAvailable: audioPreferenceSatisfied(rankedSources, requestedAudio),
         sources: rankedSources,
         streams: rankedSources,
         subtitles: allSubtitles,

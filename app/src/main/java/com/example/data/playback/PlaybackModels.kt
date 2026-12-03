@@ -64,6 +64,7 @@ data class PlaybackSource(
     val codec: String = "",
     val language: String = "",
     val audioKind: String = "",
+    val audioLanguages: List<String> = emptyList(),
     val sizeLabel: String = "",
     val headers: Map<String, String> = emptyMap(),
     val streamId: String = "",
@@ -87,11 +88,15 @@ data class PlaybackSource(
             }
         }
 
-    /** Human label for the source picker, e.g. "English Dub". */
+    /** Human label for the source picker, e.g. "English Dub" or "Hindi + English". */
     val audioDisplayLabel: String
         get() = when (normalizedAudioKind) {
             "dub" -> "English Dub"
-            "multi" -> "Dual Audio"
+            "multi" -> language.takeIf {
+                it.isNotBlank() &&
+                    !it.contains("dual", ignoreCase = true) &&
+                    !it.contains("multi", ignoreCase = true)
+            } ?: "Dual Audio"
             "sub" -> "Japanese (Sub)"
             else -> language
         }

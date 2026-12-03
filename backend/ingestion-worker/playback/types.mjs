@@ -64,6 +64,117 @@ export function deriveAudioKind(audioLanguage = '') {
   return 'original';
 }
 
+const LANGUAGE_CODE_ALIASES = {
+  hindi: 'hi',
+  hin: 'hi',
+  hi: 'hi',
+  english: 'en',
+  eng: 'en',
+  en: 'en',
+  tamil: 'ta',
+  tam: 'ta',
+  telugu: 'te',
+  tel: 'te',
+  malayalam: 'ml',
+  mal: 'ml',
+  kannada: 'kn',
+  kan: 'kn',
+  bengali: 'bn',
+  ben: 'bn',
+  marathi: 'mr',
+  mar: 'mr',
+  punjabi: 'pa',
+  pan: 'pa',
+  gujarati: 'gu',
+  guj: 'gu',
+  urdu: 'ur',
+  urd: 'ur',
+  japanese: 'ja',
+  jpn: 'ja',
+  ja: 'ja',
+  korean: 'ko',
+  kor: 'ko',
+  ko: 'ko',
+  chinese: 'zh',
+  chi: 'zh',
+  zh: 'zh',
+  spanish: 'es',
+  spa: 'es',
+  es: 'es',
+  french: 'fr',
+  fre: 'fr',
+  fr: 'fr',
+  german: 'de',
+  ger: 'de',
+  de: 'de',
+  russian: 'ru',
+  rus: 'ru',
+  ru: 'ru',
+  arabic: 'ar',
+  ara: 'ar',
+  ar: 'ar',
+  portuguese: 'pt',
+  por: 'pt',
+  pt: 'pt',
+  italian: 'it',
+  ita: 'it',
+  it: 'it'
+};
+
+/** Normalize a language name/code (e.g. "Hindi", "Hin", "hi") to a 2-letter code. */
+export function normalizeLanguageCode(value = '') {
+  const key = String(value || '').trim().toLowerCase();
+  return LANGUAGE_CODE_ALIASES[key] || '';
+}
+
+/**
+ * Extract the audio languages a source actually carries. Explicit codes from a
+ * provider always win; otherwise the label/title is scanned for language words.
+ * `multi` alone is deliberately not expanded to Hindi+English because it could
+ * be any pair.
+ */
+export function deriveAudioLanguages({ audioLanguages = [], audioLanguage = '', audioKind = '', title = '' } = {}) {
+  const codes = new Set();
+  for (const value of Array.isArray(audioLanguages) ? audioLanguages : []) {
+    const code = normalizeLanguageCode(value);
+    if (code) codes.add(code);
+  }
+  const text = `${audioLanguage || ''} ${title || ''}`.toLowerCase();
+  if (/\bhindi\b|\bhin\b|🇮🇳/u.test(text)) codes.add('hi');
+  if (/\benglish\b|\beng\b|🇬🇧|🇺🇸/u.test(text)) codes.add('en');
+  if (String(audioKind || '').toLowerCase() === 'multi' && codes.size === 0) {
+    // Unknown dual-audio pair: surface it as multi rather than inventing codes.
+  }
+  return [...codes];
+}
+
+export function languageLabel(code = '') {
+  const labels = {
+    hi: 'Hindi',
+    en: 'English',
+    ta: 'Tamil',
+    te: 'Telugu',
+    ml: 'Malayalam',
+    kn: 'Kannada',
+    bn: 'Bengali',
+    mr: 'Marathi',
+    pa: 'Punjabi',
+    gu: 'Gujarati',
+    ur: 'Urdu',
+    ja: 'Japanese',
+    ko: 'Korean',
+    zh: 'Chinese',
+    es: 'Spanish',
+    fr: 'French',
+    de: 'German',
+    ru: 'Russian',
+    ar: 'Arabic',
+    pt: 'Portuguese',
+    it: 'Italian'
+  };
+  return labels[String(code || '').toLowerCase()] || String(code || '').toUpperCase();
+}
+
 export function normalizeQualityLabel(raw = '') {
   const clean = String(raw || '').trim();
   if (!clean) return 'Auto';
@@ -108,6 +219,12 @@ export function normalizeSource(raw) {
     : [];
   const audioLanguage = String(raw.audioLanguage || raw.language || 'Original');
   const audioKind = String(raw.audioKind || deriveAudioKind(audioLanguage)).toLowerCase();
+  const audioLanguages = deriveAudioLanguages({
+    audioLanguages: raw.audioLanguages,
+    audioLanguage,
+    audioKind,
+    title: raw.audioTitle || ''
+  });
 
   return {
     provider: String(raw.provider || 'unknown'),
@@ -122,6 +239,7 @@ export function normalizeSource(raw) {
     sizeLabel: String(raw.sizeLabel || raw.size || ''),
     audioLanguage,
     audioKind: ['dub', 'sub', 'multi', 'original'].includes(audioKind) ? audioKind : 'original',
+    audioLanguages,
     uri,
     headers,
     subtitles,

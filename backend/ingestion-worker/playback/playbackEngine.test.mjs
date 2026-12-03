@@ -81,7 +81,7 @@ test('HTTP server exposes /health, /api/playback/health, and /api/playback/provi
     const pRes = await fetch(`${baseUrl}/api/playback/providers`);
     assert.equal(pRes.status, 200);
     const pBody = await pRes.json();
-    assert.equal(pBody.providers.length, 10);
+    assert.equal(pBody.providers.length, 11);
     const jf = pBody.providers.find((p) => p.id === 'jellyfin');
     assert.equal(jf.enabled, false);
     const aniworld = pBody.providers.find((p) => p.id === 'aniworld');
@@ -98,6 +98,10 @@ test('HTTP server exposes /health, /api/playback/health, and /api/playback/provi
     const nyaa = pBody.providers.find((p) => p.id === 'nyaa');
     assert.ok(nyaa, 'nyaa provider must be registered');
     assert.equal(nyaa.enabled, false, 'nyaa is inert without the torrent bridge');
+
+    const torrentio = pBody.providers.find((p) => p.id === 'torrentio');
+    assert.ok(torrentio, 'torrentio provider must be registered');
+    assert.equal(torrentio.enabled, false, 'torrentio is inert without the torrent bridge');
   });
 });
 

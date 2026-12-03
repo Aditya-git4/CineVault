@@ -45,6 +45,11 @@ const MAX_ACTIVE_TORRENTS = Math.max(1, Number(process.env.TORRENT_MAX_ACTIVE ||
 // WebTorrent writes pieces through an fs chunk store; keep them on the tmpfs
 // mount so a runaway download cannot fill the container's writable layer.
 const DOWNLOAD_DIR = String(process.env.TORRENT_DOWNLOAD_DIR || '/data');
+// A single 4K remux would fill the tmpfs and stall every other stream. Torrentio
+// already filters by size, but the bridge enforces its own hard ceiling so a
+// misconfigured caller cannot exhaust the host. The compose tmpfs is 4 GiB, so
+// cap a single file at 3 GiB and leave room for WebTorrent scratch space.
+const MAX_FILE_BYTES = Math.max(512 * 1024 * 1024, Number(process.env.TORRENT_MAX_FILE_BYTES || 3221225472));
 
 const VIDEO_EXTENSIONS = ['.mp4', '.mkv', '.webm', '.m4v', '.mov', '.avi'];
 
@@ -145,9 +150,16 @@ function episodeScore(name, season, episode) {
   return 0;
 }
 
-function pickVideoFile(torrent, { season = 0, episode = 0 } = {}) {
+function pickVideoFile(torrent, { season = 0, episode = 0, fileIdx = null } = {}) {
   const files = (torrent.files || []).filter((file) => isVideo(file.name));
   if (files.length === 0) return null;
+
+  // Torrentio tells us the exact file inside a multi-file torrent. Trust it
+  // when it points at a real video; it avoids guessing from filenames.
+  if (Number.isInteger(fileIdx) && fileIdx >= 0) {
+    const exact = (torrent.files || [])[fileIdx];
+    if (exact && isVideo(exact.name)) return exact;
+  }
 
   if (Number(episode) > 0) {
     const matched = files
@@ -261,6 +273,8 @@ async function handleStream(req, res, url) {
 
   const season = Number(url.searchParams.get('season') || 0) || 0;
   const episode = Number(url.searchParams.get('episode') || 0) || 0;
+  const fileIdxRaw = url.searchParams.get('fileIdx');
+  const fileIdx = fileIdxRaw === null ? null : Number(fileIdxRaw);
 
   let torrent;
   let file;
@@ -268,7 +282,11 @@ async function handleStream(req, res, url) {
     const { session } = getOrAddTorrent(magnet);
     torrent = session.torrent;
     await waitForMetadata(torrent);
-    file = pickVideoFile(torrent, { season, episode });
+    file = pickVideoFile(torrent, {
+      season,
+      episode,
+      fileIdx: Number.isInteger(fileIdx) && fileIdx >= 0 ? fileIdx : null
+    });
   } catch (err) {
     // A failed magnet must not pin a dead torrent in memory.
     const hash = hashMagnet(magnet);
@@ -293,6 +311,11 @@ async function handleStream(req, res, url) {
   }
 
   const totalSize = file.length;
+  if (totalSize > MAX_FILE_BYTES) {
+    return sendJson(res, 413, {
+      error: `torrent video file is ${Math.round(totalSize / (1024 * 1024 * 1024) * 10) / 10} GB, above the ${Math.round(MAX_FILE_BYTES / (1024 * 1024 * 1024) * 10) / 10} GB bridge limit`
+    });
+  }
   const range = parseRange(req.headers.range, totalSize);
   if (range?.invalid) {
     res.writeHead(416, { 'Content-Range': `bytes */${totalSize}` });

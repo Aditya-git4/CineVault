@@ -300,24 +300,33 @@ fun PlayerScreen(
     }
 
     // Dual-audio files often start on the Japanese track. Keep the embedded
-    // track aligned with the requested audio: English for dub, Japanese for sub.
+    // track aligned with the requested audio: the chosen language for
+    // movies/series, English for dub, Japanese for sub.
     LaunchedEffect(audioTracks, state.activeSourceIndex, state.audioPreference, state.isLoading) {
         if (audioTracks.size < 2) return@LaunchedEffect
         val source = state.activeSource ?: return@LaunchedEffect
-        if (source.normalizedAudioKind != "multi") return@LaunchedEffect
-        val wantDub = state.audioPreference.equals("dub", ignoreCase = true)
-        val target = if (wantDub) {
-            audioTracks.firstOrNull {
+        val pref = state.audioPreference.trim().lowercase()
+        val wantsLanguage = pref.length == 2 && pref.all { it.isLetter() }
+        if (source.normalizedAudioKind != "multi" && !wantsLanguage) return@LaunchedEffect
+        val target = when {
+            pref == "dub" -> audioTracks.firstOrNull {
                 it.language.startsWith("en", ignoreCase = true) ||
                     it.label.contains("english", ignoreCase = true) ||
                     it.label.contains("dub", ignoreCase = true)
             }
-        } else {
-            audioTracks.firstOrNull {
+            pref == "sub" -> audioTracks.firstOrNull {
                 it.language.startsWith("ja", ignoreCase = true) ||
                     it.label.contains("japanese", ignoreCase = true) ||
                     it.label.contains("jpn", ignoreCase = true)
             } ?: audioTracks.firstOrNull()
+            wantsLanguage -> {
+                val display = Locale.forLanguageTag(pref).displayLanguage
+                audioTracks.firstOrNull {
+                    it.language.startsWith(pref, ignoreCase = true) ||
+                        (display.isNotBlank() && it.label.contains(display, ignoreCase = true))
+                }
+            }
+            else -> null
         } ?: return@LaunchedEffect
         if (target.selected) return@LaunchedEffect
         val group = currentTracksSnapshot.groups.getOrNull(target.groupIndex) ?: return@LaunchedEffect
@@ -1046,7 +1055,7 @@ fun PlayerScreen(
                             }
                             item(key = "hdr_moviebox_langs") {
                                 Text(
-                                    text = "Audio / Dub Versions",
+                                    text = "Audio Language",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.primary,
                                     modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp)
@@ -1055,11 +1064,16 @@ fun PlayerScreen(
                             items(state.availableLanguages, key = { "${it.id}_${it.subjectId}" }) { lang ->
                                 val selected = state.activeLanguageSubjectId.isNotBlank() &&
                                     (state.activeLanguageSubjectId == lang.subjectId || state.activeLanguageSubjectId == lang.id)
+                                val audioLabel = when {
+                                    lang.isDub -> "Dubbed Edition"
+                                    lang.languageCode.equals("hi", ignoreCase = true) -> "Hindi Audio"
+                                    lang.languageCode.equals("en", ignoreCase = true) -> "English Audio"
+                                    lang.id == "multi" -> "Multiple Audio Tracks"
+                                    else -> "Original / Audio Variant"
+                                }
                                 ListItem(
                                     headlineContent = { Text(lang.label) },
-                                    supportingContent = {
-                                        Text(if (lang.isDub) "Dubbed Edition" else "Original / Audio Variant")
-                                    },
+                                    supportingContent = { Text(audioLabel) },
                                     trailingContent = {
                                         if (selected) {
                                             Icon(
