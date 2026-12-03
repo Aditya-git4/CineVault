@@ -216,21 +216,30 @@ export class NyaaProvider {
     return results;
   }
 
-  async collectReleases(titles, numbers, audioPreference = 'sub', { season = 0, episode = 0 } = {}) {
-    // Nyaa search is token/substring based and returns the 75 newest matches,
-    // so a bare "Title 1" query for an airing show is often all recent
-    // episodes. Prefer precise "SxxExx" queries, then dash/EP forms, then the
-    // generic space-separated form.
+  /**
+   * Build a two-phase query plan.
+   *
+   * Phase 1 uses precise season/episode forms that are cheap and high-signal.
+   * Phase 2 falls back to the looser dash/EP/number forms that older release
+   * groups still use. Splitting them lets a well-indexed show stop after ~4
+   * queries instead of paying for the whole sweep.
+   */
+  buildSearchQueries(titles, numbers, { season = 0, episode = 0 } = {}) {
     const pad = (value) => String(value).padStart(2, '0');
+    const hasEpisode = Number(season) > 0 && Number(episode) > 0;
 
-    const queriesForTitle = (title) => {
+    const preciseFor = (title) => {
+      if (!hasEpisode) return [];
+      return [
+        `${title} S${pad(season)}E${pad(episode)}`,
+        `${title} S${Number(season)}E${Number(episode)}`,
+        `${title} S${pad(season)}E${pad(episode)} dub`,
+        `${title} dual audio`
+      ];
+    };
+
+    const extendedFor = (title) => {
       const list = [];
-      const hasEpisode = Number(season) > 0 && Number(episode) > 0;
-      if (hasEpisode) {
-        list.push(`${title} S${pad(season)}E${pad(episode)}`);
-        list.push(`${title} S${Number(season)}E${Number(episode)}`);
-        list.push(`${title} S${pad(season)}E${pad(episode)} dub`);
-      }
       // Alternate audio discovery: even a sub-first request must learn that a
       // dub/dual-audio release exists, or the player can never offer it.
       list.push(`${title} dual audio`);
@@ -251,28 +260,81 @@ export class NyaaProvider {
 
     // Interleave titles so a low cap still queries every title (the English
     // and native names often match different release groups).
-    const perTitle = titles.slice(0, 2).map((title) => dedupeStrings(queriesForTitle(title)));
-    const queries = [];
-    const longest = perTitle.reduce((max, list) => Math.max(max, list.length), 0);
-    for (let index = 0; index < longest; index += 1) {
-      for (const list of perTitle) {
-        if (list[index]) queries.push(list[index]);
+    const interleave = (builder) => {
+      const perTitle = titles.slice(0, 2).map((title) => dedupeStrings(builder(title)));
+      const queries = [];
+      const longest = perTitle.reduce((max, list) => Math.max(max, list.length), 0);
+      for (let index = 0; index < longest; index += 1) {
+        for (const list of perTitle) {
+          if (list[index]) queries.push(list[index]);
+        }
       }
-    }
+      return dedupeStrings(queries);
+    };
 
+    const precise = interleave(preciseFor);
+    const preciseKeys = new Set(precise.map((query) => query.toLowerCase()));
+    const extended = interleave(extendedFor)
+      .filter((query) => !preciseKeys.has(query.toLowerCase()));
+    return { precise, extended };
+  }
+
+  async collectReleases(titles, numbers, audioPreference = 'sub', { season = 0, episode = 0, stopWhen = null } = {}) {
+    const { precise, extended } = this.buildSearchQueries(titles, numbers, { season, episode });
     const collected = [];
     const seen = new Set();
-    const results = await this.fetchQueries(dedupeStrings(queries).slice(0, 16));
-    for (const result of results) {
-      if (result.status !== 'fulfilled') continue;
-      for (const item of result.value) {
-        const key = item.infoHash || item.guid || item.title;
-        if (seen.has(key) || !item.magnet) continue;
-        seen.add(key);
-        collected.push({ ...item, parsed: parseReleaseTitle(item.title) });
+    const merge = (results) => {
+      for (const result of results) {
+        if (result.status !== 'fulfilled') continue;
+        for (const item of result.value) {
+          const key = item.infoHash || item.guid || item.title;
+          if (seen.has(key) || !item.magnet) continue;
+          seen.add(key);
+          collected.push({ ...item, parsed: parseReleaseTitle(item.title) });
+        }
       }
+    };
+
+    const preciseQueries = precise.slice(0, 8);
+    if (preciseQueries.length > 0) {
+      merge(await this.fetchQueries(preciseQueries, 4));
+      // Both audio kinds are already playable and matched a single episode:
+      // the remaining loose queries cannot improve the answer materially.
+      if (stopWhen && collected.length > 0 && stopWhen(collected)) return collected;
+    }
+
+    const remaining = Math.max(0, 16 - preciseQueries.length);
+    const extendedQueries = extended.slice(0, remaining);
+    if (extendedQueries.length > 0) {
+      merge(await this.fetchQueries(extendedQueries, 4));
     }
     return collected;
+  }
+
+  /**
+   * True when the precise phase already found a concrete single episode for
+   * the requested audio plus at least one source for the other audio kind.
+   */
+  hasPreciseCoverage(releases, { titles, season, numbers, audioPreference, absoluteNumber = 0, relativeNumber = 0 }) {
+    const ranked = this.rankForCandidates(releases, {
+      titles,
+      season,
+      numbers,
+      audioPreference,
+      absoluteNumber,
+      relativeNumber
+    });
+    const singleKinds = new Set();
+    for (const entry of ranked) {
+      const parsed = entry.release?.parsed;
+      if (!parsed || parsed.isBatch) continue;
+      if (!(Number(parsed.episode) > 0)) continue;
+      singleKinds.add(String(parsed.audioKind || '').toLowerCase());
+    }
+    const requested = String(audioPreference || 'sub').toLowerCase() === 'dub' ? 'dub' : 'sub';
+    const alternate = requested === 'dub' ? 'sub' : 'dub';
+    const coversLoosely = (kind) => singleKinds.has(kind) || singleKinds.has('multi');
+    return singleKinds.has(requested) && coversLoosely(alternate);
   }
 
   rankForCandidates(releases, { titles, season, numbers, audioPreference, absoluteNumber = 0, relativeNumber = 0 }) {
@@ -374,11 +436,23 @@ export class NyaaProvider {
       };
     }
 
+    const absolute = this.numbering
+      ? await this.numbering.absoluteEpisode({ tmdbId: query.tmdbId, season, episode })
+      : null;
+
     let releases = [];
     try {
       releases = await this.collectReleases(query.titles, wanted, requested, {
         season: Number(season) || 0,
-        episode: Number(episode) || 0
+        episode: Number(episode) || 0,
+        stopWhen: (partial) => this.hasPreciseCoverage(partial, {
+          titles: query.titles,
+          season: Number(season) || 0,
+          numbers: wanted,
+          audioPreference: requested,
+          absoluteNumber: absolute,
+          relativeNumber: Number(episode) || 0
+        })
       });
     } catch (err) {
       return {
@@ -395,10 +469,6 @@ export class NyaaProvider {
         message: 'Nyaa returned no release for this episode.'
       };
     }
-
-    const absolute = this.numbering
-      ? await this.numbering.absoluteEpisode({ tmdbId: query.tmdbId, season, episode })
-      : null;
 
     const ranked = this.rankForCandidates(releases, {
       titles: query.titles,

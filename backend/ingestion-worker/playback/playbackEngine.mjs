@@ -49,17 +49,68 @@ function audioPreferenceSatisfied(sources = [], audioPreference = 'sub') {
   });
 }
 
+/**
+ * Strict variant used only to decide whether an optional provider can be
+ * skipped. A dual-audio (`multi`) file carries an English track but most
+ * players start it on the Japanese track, so it must not stop us from looking
+ * for a real `dub` release. Playback reporting keeps the lenient view above
+ * (a multi file does contain dub audio).
+ */
+function audioPreferenceStrictlySatisfied(sources = [], audioPreference = 'sub') {
+  const want = String(audioPreference || '').toLowerCase() === 'dub' ? 'dub' : 'sub';
+  return sources.some((source) => {
+    const kind = String(source?.audioKind || '').toLowerCase();
+    if (want === 'dub') return kind === 'dub';
+    // A dual-audio file starts on its Japanese track, so it is a valid sub
+    // source and does not warrant another provider probe for sub.
+    return kind === 'sub' || kind === 'multi';
+  });
+}
+
+function buildResultCacheKey({
+  mediaId,
+  mediaType,
+  season,
+  episode,
+  audioPreference,
+  languageId,
+  title,
+  originalTitle,
+  releaseYear,
+  hints
+}) {
+  return JSON.stringify([
+    String(mediaId || ''),
+    String(mediaType || 'MOVIE').toUpperCase(),
+    Number(season) || 0,
+    Number(episode) || 0,
+    String(audioPreference || 'sub').toLowerCase() === 'dub' ? 'dub' : 'sub',
+    String(languageId || ''),
+    String(title || ''),
+    String(originalTitle || ''),
+    String(releaseYear || ''),
+    hints && typeof hints === 'object' ? hints : {}
+  ]);
+}
+
 export class PlaybackEngine {
   constructor({
     providers = [],
     idMatcher,
     healthMonitor,
-    metadataEnrichment = null
+    metadataEnrichment = null,
+    resultCacheTtlMs = 60_000
   }) {
     this.providers = providers;
     this.idMatcher = idMatcher;
     this.healthMonitor = healthMonitor;
     this.metadataEnrichment = metadataEnrichment;
+    // Repeat opens (detail sheet -> player) otherwise re-run every provider.
+    // Only successful resolutions are cached; failures are never sticky so a
+    // newly indexed release is visible on the very next attempt.
+    this.resultCacheTtlMs = Math.max(0, Number(resultCacheTtlMs) || 0);
+    this.resultCache = new Map();
+    this.maxResultCacheEntries = 200;
   }
 
   isProviderEligible(provider, mediaType) {
@@ -92,15 +143,34 @@ export class PlaybackEngine {
    * torrent with DDL. `fallbackOnly` providers (Nyaa) run only when nothing
    * played at all. Existing providers set neither flag and keep their exact
    * previous probing behaviour.
+   *
+   * The check is deliberately strict for the requested audio kind: a
+   * dual-audio file satisfies "sub" but not "dub", because ExoPlayer starts it
+   * on the Japanese track. That is what lets Nyaa supply a real English dub
+   * when AnimeTosho only has a multi-audio release.
    */
   shouldSkipProvider(provider, sources, audioPreference) {
     if (!Array.isArray(sources) || sources.length === 0) return false;
-    if (!audioPreferenceSatisfied(sources, audioPreference)) return false;
+    if (!audioPreferenceStrictlySatisfied(sources, audioPreference)) return false;
     if (provider.fallbackOnly) return true;
     if (provider.fillAudioOnly) {
       return sources.some((source) => !/torrent/i.test(String(source.sourceProviderId || '')));
     }
     return false;
+  }
+
+  skipStatus(provider, audioPreference) {
+    const want = String(audioPreference || '').toLowerCase() === 'dub' ? 'dub' : 'sub';
+    return {
+      provider: provider.id,
+      name: provider.displayName,
+      status: 'SKIPPED',
+      skipped: true,
+      sourceCount: 0,
+      message: provider.fallbackOnly
+        ? `${provider.displayName} skipped: existing sources already provide ${want}.`
+        : `${provider.displayName} skipped: an existing non-torrent source already provides ${want}.`
+    };
   }
 
   mergeDeduplicatedSources({
@@ -209,7 +279,10 @@ export class PlaybackEngine {
 
     for (const provider of activeProviders) {
       try {
-        if (this.shouldSkipProvider(provider, collectedSources, audioPreference)) continue;
+        if (this.shouldSkipProvider(provider, collectedSources, audioPreference)) {
+          providerStatuses.push(this.skipStatus(provider, audioPreference));
+          continue;
+        }
         const match = await provider.matchMedia(target, knownIds);
         if (!match) {
           providerStatuses.push({
@@ -355,6 +428,32 @@ export class PlaybackEngine {
     releaseYear = '',
     hints = {}
   }) {
+    const cacheKey = this.resultCacheTtlMs > 0
+      ? buildResultCacheKey({
+          mediaId,
+          mediaType,
+          season,
+          episode,
+          audioPreference,
+          languageId,
+          title,
+          originalTitle,
+          releaseYear,
+          hints
+        })
+      : '';
+    if (cacheKey) {
+      const cached = this.resultCache.get(cacheKey);
+      if (cached && Date.now() - cached.savedAt < this.resultCacheTtlMs) {
+        return {
+          ...cached.value,
+          sources: [...cached.value.sources],
+          streams: [...(cached.value.streams || cached.value.sources)],
+          cacheHit: true
+        };
+      }
+    }
+
     const normType = String(mediaType || 'MOVIE').toUpperCase();
     const activeProviders = orderProvidersForAudio(this.getEnabledProvidersForType(normType), audioPreference);
     if (activeProviders.length === 0) {
@@ -382,7 +481,10 @@ export class PlaybackEngine {
 
     for (const provider of activeProviders) {
       try {
-        if (this.shouldSkipProvider(provider, collectedSources, audioPreference)) continue;
+        if (this.shouldSkipProvider(provider, collectedSources, audioPreference)) {
+          providerStatuses.push(this.skipStatus(provider, audioPreference));
+          continue;
+        }
         const match = await provider.matchMedia(target, knownIds);
         if (!match) {
           providerStatuses.push({ provider: provider.id, name: provider.displayName, status: PLAYBACK_STATUS.NO_PROVIDER_MATCH });
@@ -441,7 +543,7 @@ export class PlaybackEngine {
         .flatMap(ps => ps.languages || [])
         .filter((l, i, arr) => arr.findIndex(x => x.id === l.id) === i);
       const activeLanguageId = providerStatuses.find(ps => ps.languages?.length > 0)?.activeLanguageId || '';
-      return {
+      const result = {
         mediaId,
         status: PLAYBACK_STATUS.AVAILABLE,
         state: PLAYBACK_STATUS.AVAILABLE,
@@ -458,6 +560,8 @@ export class PlaybackEngine {
         providerStatuses,
         message: null
       };
+      this.rememberResult(cacheKey, result);
+      return result;
     }
 
     const finalStatus = this.pickAggregateFailureStatus(providerStatuses);
@@ -499,6 +603,15 @@ export class PlaybackEngine {
       }
     }
     return { mediaId, provider: null, seasons: [] };
+  }
+
+  rememberResult(cacheKey, result) {
+    if (!cacheKey || !result || result.status !== PLAYBACK_STATUS.AVAILABLE) return;
+    this.resultCache.set(cacheKey, { value: result, savedAt: Date.now() });
+    if (this.resultCache.size > this.maxResultCacheEntries) {
+      const oldest = [...this.resultCache.entries()].sort((a, b) => a[1].savedAt - b[1].savedAt)[0];
+      if (oldest) this.resultCache.delete(oldest[0]);
+    }
   }
 
   pickAggregateFailureStatus(providerStatuses) {

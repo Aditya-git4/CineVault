@@ -266,6 +266,158 @@ test('aggregate failure messages name every failing provider', () => {
   assert.match(message, /Nyaa: Nyaa found releases/);
 });
 
+test('dual-audio does not stop a dub-specific provider from running', () => {
+  const engine = Object.create(PlaybackEngine.prototype);
+  const multi = [{ sourceProviderId: 'animetosho:torrent', audioKind: 'multi' }];
+  // A dual-audio MKV contains English audio but starts on Japanese, so it must
+  // not prevent a provider from looking for an explicit dub release.
+  assert.equal(engine.shouldSkipProvider({ fallbackOnly: true }, multi, 'dub'), false);
+  // For sub it is a valid match, so the fallback is not needed.
+  assert.equal(engine.shouldSkipProvider({ fallbackOnly: true }, multi, 'sub'), true);
+});
+
+test('Nyaa stops after precise queries when both audio kinds already match', async () => {
+  const xml = nyalaRss([
+    { id: 41, title: '[SubsPlease] Frieren - 05 (1080p)', hash: '5'.repeat(40) },
+    { id: 42, title: '[Yameii] Frieren - 05 [English Dub] [1080p]', hash: '6'.repeat(40) }
+  ]);
+  const queries = [];
+  const provider = new NyaaProvider({
+    enabled: true,
+    torrentBridgeBaseUrl: 'http://bridge:8098',
+    torrentBridgeToken: TOKEN,
+    fetchImpl: async (url) => {
+      queries.push(decodeURIComponent(String(url).replace(/\+/g, ' ')));
+      return { ok: true, text: async () => xml };
+    }
+  });
+  const match = await provider.matchMedia({ title: 'Frieren', mediaType: 'ANIME' });
+  const result = await provider.resolveSources({ externalId: match.externalId, season: 1, episode: 5, audioPreference: 'sub' });
+
+  assert.equal(result.status, 'AVAILABLE');
+  assert.deepEqual(result.languages.map((language) => language.id).sort(), ['dub', 'sub']);
+  // Only the precise SxxExx/dub/dual-audio phase should have run.
+  assert.ok(queries.length <= 8, `expected the precise phase only, got ${queries.length} queries`);
+  assert.ok(queries.some((url) => /S01E05/i.test(url)), 'expected a precise SxxExx query');
+  assert.ok(!queries.some((url) => /Frieren 5$/i.test(url)), 'loose numeric query should be skipped');
+});
+
+test('Nyaa falls through to the loose phase when precise queries miss', async () => {
+  const xml = nyalaRss([
+    { id: 43, title: '[SubsPlease] Frieren - 05 (1080p)', hash: '7'.repeat(40) }
+  ]);
+  const queries = [];
+  const provider = new NyaaProvider({
+    enabled: true,
+    torrentBridgeBaseUrl: 'http://bridge:8098',
+    torrentBridgeToken: TOKEN,
+    fetchImpl: async (url) => {
+      queries.push(decodeURIComponent(String(url).replace(/\+/g, ' ')));
+      return { ok: true, text: async () => xml };
+    }
+  });
+  const match = await provider.matchMedia({ title: 'Frieren', mediaType: 'ANIME' });
+  const result = await provider.resolveSources({ externalId: match.externalId, season: 1, episode: 5, audioPreference: 'sub' });
+  assert.equal(result.status, 'AVAILABLE');
+  assert.ok(queries.length > 8, `expected the loose phase to run, got ${queries.length} queries`);
+});
+
+test('playback engine reuses a successful resolution for repeat opens', async () => {
+  let resolveCalls = 0;
+  const provider = {
+    id: 'stub',
+    displayName: 'Stub',
+    providerCode: 'STUB',
+    enabled: true,
+    isConfigured: true,
+    supportedMediaTypes: ['ANIME'],
+    supportedAudio: ['sub'],
+    matchMedia: async () => ({ externalId: 'stub-1', reason: 'KNOWN_EXTERNAL_ID' }),
+    resolveSources: async () => {
+      resolveCalls += 1;
+      return {
+        status: 'AVAILABLE',
+        sources: [{
+          provider: 'Stub',
+          sourceProviderId: 'stub:ddl',
+          uri: 'https://cdn.example.com/ep1.m3u8',
+          audioKind: 'sub',
+          supported: true,
+          isDrmProtected: false
+        }],
+        languages: [{ id: 'sub', label: 'Japanese (Sub)' }],
+        activeLanguageId: 'sub'
+      };
+    }
+  };
+  const engine = new PlaybackEngine({
+    providers: [provider],
+    idMatcher: { getKnownExternalIds: async () => ({}), saveConfirmedMapping: async () => {} },
+    healthMonitor: null,
+    resultCacheTtlMs: 60_000
+  });
+  const request = { mediaId: 'anime_1', mediaType: 'ANIME', season: 1, episode: 1, audioPreference: 'sub', title: 'Frieren' };
+  const first = await engine.resolveSources(request);
+  const second = await engine.resolveSources(request);
+  assert.equal(first.status, 'AVAILABLE');
+  assert.equal(second.status, 'AVAILABLE');
+  assert.equal(second.cacheHit, true);
+  assert.equal(resolveCalls, 1, 'provider should only resolve once inside the cache window');
+});
+
+test('engine records why an optional provider was skipped', async () => {
+  let fallbackCalls = 0;
+  const primary = {
+    id: 'primary',
+    displayName: 'Primary',
+    providerCode: 'PRIMARY',
+    enabled: true,
+    isConfigured: true,
+    supportedMediaTypes: ['ANIME'],
+    supportedAudio: ['dub'],
+    matchMedia: async () => ({ externalId: 'primary-1', reason: 'KNOWN_EXTERNAL_ID' }),
+    resolveSources: async () => ({
+      status: 'AVAILABLE',
+      sources: [{
+        provider: 'Primary',
+        sourceProviderId: 'primary:ddl',
+        uri: 'https://cdn.example.com/dub.m3u8',
+        audioKind: 'dub',
+        supported: true,
+        isDrmProtected: false
+      }],
+      languages: [{ id: 'dub', label: 'English Dub', isDub: true }],
+      activeLanguageId: 'dub'
+    })
+  };
+  const fallback = {
+    id: 'fallback',
+    displayName: 'Fallback',
+    providerCode: 'FALLBACK',
+    enabled: true,
+    isConfigured: true,
+    supportedMediaTypes: ['ANIME'],
+    supportedAudio: ['dub'],
+    fallbackOnly: true,
+    matchMedia: async () => { fallbackCalls += 1; return null; },
+    resolveSources: async () => { fallbackCalls += 1; return { status: 'NO_STREAM_FOUND', sources: [] }; }
+  };
+  const engine = new PlaybackEngine({
+    providers: [primary, fallback],
+    idMatcher: { getKnownExternalIds: async () => ({}), saveConfirmedMapping: async () => {} },
+    healthMonitor: null,
+    resultCacheTtlMs: 0
+  });
+  const result = await engine.resolveSources({ mediaId: 'anime_2', mediaType: 'ANIME', season: 1, episode: 1, audioPreference: 'dub', title: 'Frieren' });
+  assert.equal(result.status, 'AVAILABLE');
+  assert.equal(fallbackCalls, 0);
+  const skipped = result.providerStatuses.find((entry) => entry.provider === 'fallback');
+  assert.ok(skipped, 'skipped provider must be reported');
+  assert.equal(skipped.status, 'SKIPPED');
+  assert.equal(skipped.skipped, true);
+  assert.match(skipped.message, /already provide dub/);
+});
+
 test('optional providers are skipped only when playback is already satisfied', () => {
   const engine = Object.create(PlaybackEngine.prototype);
   const subDdl = [{ sourceProviderId: 'animetosho:gofile', audioKind: 'sub' }];

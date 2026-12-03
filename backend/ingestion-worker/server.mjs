@@ -410,7 +410,10 @@ export async function createCineVaultBackend(options = {}) {
     providers,
     idMatcher,
     healthMonitor,
-    metadataEnrichment
+    metadataEnrichment,
+    // Repeat opens of the same episode are served from a very short cache.
+    // 0 disables it; failures are never cached.
+    resultCacheTtlMs: Number(env.PLAYBACK_RESULT_CACHE_TTL_MS ?? 60_000)
   });
 
   const catalogueService = options.catalogueService || new CatalogueService({
