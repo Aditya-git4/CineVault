@@ -65,6 +65,7 @@ export function extractSeriesTitle(title = '') {
     /\bS\d{1,2}\s*[-_. ]\s*\d{1,4}\b/i,
     /\bS\d{1,2}\b/i,
     /\bSeason\s*\d{1,2}\b/i,
+    /\b\d{1,2}(?:st|nd|rd|th)\s*Season\b/i,
     /\bE(?:P)?\s*\d{1,4}\b/i,
     /\bEpisode\s*\d{1,4}\b/i,
     /\b(?:Batch|Complete|Season\s+Pack)\b/i,
@@ -131,6 +132,20 @@ export function parseEpisode(title = '') {
   const sDashRange = text.match(/\bS(\d{1,2})\s*[-_. ]\s*(\d{1,4})\s*[-~]\s*(\d{1,4})\b/i);
   const bracketRange = text.match(/[\[(]\s*(\d{1,4})\s*[-~]\s*(\d{1,4})\s*[\])]/);
   const isBatchWord = /\b(batch|complete|season\s+pack)\b/i.test(text);
+
+  // Multi-season packs: "Seasons 1-4", "S01-S04", "Season 1 to 4". These are
+  // dangerous for a single-episode request because the pack may belong to a
+  // different entry in the franchise (e.g. the 2017 Black Clover batch being
+  // served for the 2026 "Black Clover Season 2").
+  const seasonRange = text.match(/\bSeasons?\s*(\d{1,2})\s*(?:[-–~]|to)\s*(\d{1,2})\b/i)
+    || text.match(/\bS(\d{1,2})\s*[-–~]\s*S(\d{1,2})\b/i);
+  const seasonRangeStart = seasonRange ? Number(seasonRange[1]) || 0 : 0;
+  const seasonRangeEnd = seasonRange ? Number(seasonRange[2]) || 0 : 0;
+  const pluralSeasons = /\bSeasons\s+\d|\bSeasons\s*:/i.test(text);
+  const isMultiSeason = Boolean(
+    (seasonRangeStart > 0 && seasonRangeEnd > seasonRangeStart) ||
+    pluralSeasons
+  );
 
   // Bare ranges are extremely common in batch names and carry no S/E marker:
   //   "[Raze] Overgeared - 01-10 (Dual-Audio)"  -> episodes 1..10
@@ -215,7 +230,31 @@ export function parseEpisode(title = '') {
     || (season > 0 && episode === 0 && /\bS\d{1,2}\b/i.test(text))
   );
 
-  return { season, episode, episodeStart, episodeEnd, isBatch };
+  return {
+    season,
+    episode,
+    episodeStart,
+    episodeEnd,
+    seasonStart: seasonRangeStart,
+    seasonEnd: seasonRangeEnd,
+    isMultiSeason,
+    isBatch
+  };
+}
+
+/**
+ * Extract a release year such as "(2017)" or ".2026." without mistaking a
+ * resolution (1920x1080) or a season number for a year.
+ */
+export function parseReleaseYear(title = '') {
+  const text = String(title);
+  // Do not treat an episode number ("S01E2026") or a resolution as a year.
+  const matches = text.matchAll(/(?<![xXeE\d])(19\d{2}|20\d{2})(?!\d|[pPxX])/g);
+  for (const match of matches) {
+    const year = Number(match[1]);
+    if (year >= 1900 && year <= 2099) return year;
+  }
+  return 0;
 }
 
 /**
@@ -232,6 +271,7 @@ export function parseReleaseTitle(title = '') {
     normalizedTitle: normalizeText(cleanReleaseTitle(title)),
     seriesTitle,
     normalizedSeriesTitle: normalizeText(seriesTitle),
+    releaseYear: parseReleaseYear(title),
     ...episode,
     ...audio,
     ...quality
@@ -250,6 +290,18 @@ export function scoreRelease(release, request = {}) {
   const wantAudio = String(request.audioPreference || 'sub').toLowerCase() === 'dub' ? 'dub' : 'sub';
 
   const parsed = release.parsed || parseReleaseTitle(release.title);
+
+  // A release that names a different year is a different entry in the
+  // franchise. This is what stops the 2017 Black Clover batch from being used
+  // for the 2026 "Black Clover Season 2".
+  const wantYear = Number(request.releaseYear || 0);
+  if (wantYear > 0 && Number(parsed.releaseYear) > 0 && Math.abs(wantYear - Number(parsed.releaseYear)) > 1) {
+    return null;
+  }
+
+  // "Seasons 1-4" / "S01-S04" / "Complete Series" packs cannot be trusted to
+  // map a single requested episode to the right season of a specific entry.
+  if (wantEpisode > 0 && parsed.isMultiSeason) return null;
 
   if (wantEpisode > 0) {
     if (parsed.isBatch) {

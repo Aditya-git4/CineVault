@@ -243,7 +243,13 @@ class AniListProviderAdapter(
             }
         }
 
-        val totalEpisodes = mediaObj.intVal("episodes", 0)
+        // AniList returns `episodes: null` for currently airing shows. Derive
+        // the aired count from nextAiringEpisode so a new season still exposes
+        // its episodes instead of an empty list.
+        val declaredEpisodes = mediaObj.intVal("episodes", 0)
+        val nextAiringEpisode = mediaObj.obj("nextAiringEpisode")?.intVal("episode", 0) ?: 0
+        val airedEpisodes = if (nextAiringEpisode > 1) nextAiringEpisode - 1 else 0
+        val totalEpisodes = if (declaredEpisodes > 0) declaredEpisodes else airedEpisodes
         val durationMin = mediaObj.intVal("duration", 0)
         val seasons = if (totalEpisodes > 0 && mediaObj.str("format") != "MOVIE") {
             val cap = totalEpisodes.coerceAtMost(100)
@@ -259,7 +265,11 @@ class AniListProviderAdapter(
             listOf(
                 SeasonGroup(
                     seasonNumber = 1,
-                    label = if (totalEpisodes > 100) "Episodes (1–100 of $totalEpisodes)" else "Episodes ($totalEpisodes)",
+                    label = when {
+                        declaredEpisodes > 100 -> "Episodes (1–100 of $declaredEpisodes)"
+                        declaredEpisodes > 0 -> "Episodes ($totalEpisodes)"
+                        else -> "Episodes ($totalEpisodes aired)"
+                    },
                     episodes = epList,
                     posterUrl = summary.posterUrl
                 )
@@ -473,6 +483,7 @@ class AniListProviderAdapter(
             startDate { year month day }
             seasonYear
             episodes
+            nextAiringEpisode { episode airingAt }
             duration
             countryOfOrigin
             genres

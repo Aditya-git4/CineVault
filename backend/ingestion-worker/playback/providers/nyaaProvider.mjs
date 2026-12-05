@@ -58,6 +58,25 @@ function dedupeStrings(values = []) {
   return out;
 }
 
+/**
+ * AniList models a sequel as its own entry with season 1, while release names
+ * use the franchise season ("Black Clover 2nd Season", "Black Clover Season
+ * 2"). Recover that release season from the entry title so Nyaa searches and
+ * the bridge's file picker target the right season.
+ */
+export function seasonFromTitles(titles = []) {
+  for (const title of titles) {
+    const text = String(title || '');
+    const seasonWord = text.match(/\bSeason\s*(\d{1,2})\b/i)
+      || text.match(/\b(\d{1,2})(?:st|nd|rd|th)\s*Season\b/i);
+    if (seasonWord) {
+      const value = Number(seasonWord[1]);
+      if (value > 0) return value;
+    }
+  }
+  return 0;
+}
+
 /** Search variants for one episode number ("7", "07", "1163"). */
 function episodeVariants(number) {
   const num = Number(number) || 0;
@@ -132,7 +151,8 @@ export class NyaaProvider {
         originalTitle,
         ...(Array.isArray(target.alternateTitles) ? target.alternateTitles.slice(0, 4) : [])
       ]).slice(0, 5),
-      tmdbId: String(target.tmdbId || '').trim()
+      tmdbId: String(target.tmdbId || '').trim(),
+      releaseYear: String(target.releaseYear || '').trim()
     };
 
     return {
@@ -315,14 +335,15 @@ export class NyaaProvider {
    * True when the precise phase already found a concrete single episode for
    * the requested audio plus at least one source for the other audio kind.
    */
-  hasPreciseCoverage(releases, { titles, season, numbers, audioPreference, absoluteNumber = 0, relativeNumber = 0 }) {
+  hasPreciseCoverage(releases, { titles, season, numbers, audioPreference, absoluteNumber = 0, relativeNumber = 0, releaseYear = 0 }) {
     const ranked = this.rankForCandidates(releases, {
       titles,
       season,
       numbers,
       audioPreference,
       absoluteNumber,
-      relativeNumber
+      relativeNumber,
+      releaseYear
     });
     const singleKinds = new Set();
     for (const entry of ranked) {
@@ -337,7 +358,7 @@ export class NyaaProvider {
     return singleKinds.has(requested) && coversLoosely(alternate);
   }
 
-  rankForCandidates(releases, { titles, season, numbers, audioPreference, absoluteNumber = 0, relativeNumber = 0 }) {
+  rankForCandidates(releases, { titles, season, numbers, audioPreference, absoluteNumber = 0, relativeNumber = 0, releaseYear = 0 }) {
     const absolute = Number(absoluteNumber) || 0;
     const relative = Number(relativeNumber) || 0;
     // For long-runners the index uses one continuous episode number (1162),
@@ -357,6 +378,7 @@ export class NyaaProvider {
         // Lets "S01E1162" pass the season check when 1162 is the absolute
         // number even though the app reports S23E07.
         absoluteEpisode: absolute,
+        releaseYear: Number(releaseYear) || 0,
         audioPreference
       }, { limit: 30 });
 
@@ -424,6 +446,11 @@ export class NyaaProvider {
     }
 
     const requested = String(audioPreference || 'sub').toLowerCase() === 'dub' ? 'dub' : 'sub';
+    // AniList models a sequel as its own entry with season 1, but release names
+    // use the franchise season ("Black Clover 2nd Season"). Use the
+    // title-derived season for release matching and file selection; keep the
+    // caller's season for absolute-episode numbering, which is entry-relative.
+    const releaseSeason = seasonFromTitles(query.titles) || (Number(season) || 0);
     const numbers = this.numbering
       ? await this.numbering.episodeCandidates({ tmdbId: query.tmdbId, season, episode })
       : [Number(episode) || 0];
@@ -443,15 +470,16 @@ export class NyaaProvider {
     let releases = [];
     try {
       releases = await this.collectReleases(query.titles, wanted, requested, {
-        season: Number(season) || 0,
+        season: releaseSeason,
         episode: Number(episode) || 0,
         stopWhen: (partial) => this.hasPreciseCoverage(partial, {
           titles: query.titles,
-          season: Number(season) || 0,
+          season: releaseSeason,
           numbers: wanted,
           audioPreference: requested,
           absoluteNumber: absolute,
-          relativeNumber: Number(episode) || 0
+          relativeNumber: Number(episode) || 0,
+          releaseYear: query.releaseYear
         })
       });
     } catch (err) {
@@ -472,11 +500,12 @@ export class NyaaProvider {
 
     const ranked = this.rankForCandidates(releases, {
       titles: query.titles,
-      season: Number(season) || 0,
+      season: releaseSeason,
       numbers: wanted,
       audioPreference: requested,
       absoluteNumber: absolute,
-      relativeNumber: Number(episode) || 0
+      relativeNumber: Number(episode) || 0,
+      releaseYear: query.releaseYear
     });
 
     // Supply at least one playable torrent per advertised audio kind, not just
@@ -489,7 +518,7 @@ export class NyaaProvider {
     const cap = Math.max(this.maxCandidates, 2);
     const addEntry = (entry) => {
       if (!entry || sources.length >= cap) return false;
-      const source = this.buildTorrentSource(entry, { season });
+      const source = this.buildTorrentSource(entry, { season: releaseSeason });
       if (!source || !source.supported || source.isDrmProtected) return false;
       const key = source.streamId || source.uri;
       if (usedKeys.has(key)) return false;

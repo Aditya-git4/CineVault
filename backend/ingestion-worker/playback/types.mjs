@@ -24,31 +24,46 @@ const SENSITIVE_HEADER_KEYS = new Set([
 ]);
 
 export function detectStreamFormat(uri = '', formatHint = '', mimeHint = '') {
-  const combined = `${String(uri).split('?')[0]} ${formatHint} ${mimeHint}`.toLowerCase();
-  if (combined.includes('.m3u8') || combined.includes('hls') || combined.includes('mpegurl')) {
+  const path = String(uri).split('?')[0].toLowerCase();
+  const hint = `${formatHint || ''} ${mimeHint || ''}`.toLowerCase();
+  const combined = `${path} ${hint}`;
+
+  // Container hints win over codec hints. A release with `format: "mkv"` and
+  // `codec: "h264"` must stay MKV; the old code matched `h264` first and
+  // mislabelled it MP4.
+  if (combined.includes('.m3u8') || /\b(m3u8|hls|mpegurl)\b/.test(hint)) {
     return { format: 'HLS', mimeType: 'application/x-mpegURL', supported: true };
   }
-  if (combined.includes('.mpd') || combined.includes('dash')) {
+  if (combined.includes('.mpd') || /\bdash\b/.test(hint)) {
     return { format: 'DASH', mimeType: 'application/dash+xml', supported: true };
   }
-  if (combined.includes('.mp4') || combined.includes('video/mp4') || combined.includes('h264') || combined.includes('avc')) {
-    return { format: 'MP4', mimeType: 'video/mp4', supported: true };
+  if (combined.includes('.mkv') || /\b(mkv|matroska)\b/.test(hint)) {
+    return { format: 'MKV', mimeType: 'video/x-matroska', supported: true };
   }
-  if (combined.includes('.webm') || combined.includes('video/webm')) {
+  if (combined.includes('.webm') || /\bwebm\b/.test(hint)) {
     return { format: 'WEBM', mimeType: 'video/webm', supported: true };
   }
-  if (combined.includes('.mkv') || combined.includes('matroska')) {
-    return { format: 'MKV', mimeType: 'video/x-matroska', supported: true };
+  if (
+    combined.includes('.mp4') ||
+    combined.includes('.m4v') ||
+    /\b(mp4|m4v)\b/.test(hint) ||
+    hint.includes('video/mp4') ||
+    hint.includes('quicktime')
+  ) {
+    return { format: 'MP4', mimeType: 'video/mp4', supported: true };
   }
   if (
     combined.includes('.flv') ||
     combined.includes('.wmv') ||
     combined.includes('.avi') ||
+    combined.includes('.rmvb') ||
     combined.includes('magnet:') ||
     combined.includes('.torrent')
   ) {
     return { format: 'UNSUPPORTED', mimeType: null, supported: false };
   }
+  // Codec-only hints (h264/hevc/av1) do not identify the container; let
+  // ExoPlayer sniff it instead of guessing wrong.
   return { format: 'UNKNOWN', mimeType: null, supported: true };
 }
 
@@ -240,6 +255,9 @@ export function normalizeSource(raw) {
     audioLanguage,
     audioKind: ['dub', 'sub', 'multi', 'original'].includes(audioKind) ? audioKind : 'original',
     audioLanguages,
+    // `true`/`false` when the bridge probe confirmed or rejected this source;
+    // `null` when it was not probed (non-torrent or probe unavailable).
+    verified: raw.verified === true ? true : raw.verified === false ? false : null,
     uri,
     headers,
     subtitles,

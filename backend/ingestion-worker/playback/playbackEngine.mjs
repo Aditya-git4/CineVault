@@ -100,7 +100,14 @@ export function rankSourcesByAudio(sources = [], audioPreference = 'sub') {
     if (kind === 'original') return 2;
     return 3;
   };
-  return [...sources].sort((a, b) => rank(a) - rank(b));
+  // Within the same audio rank, a probe-verified torrent wins over an
+  // unverified one, and a known-dead source sinks to the bottom.
+  const verifiedRank = (source) => (
+    source?.verified === true ? 0 : source?.verified === false ? 2 : 1
+  );
+  return [...sources].sort((a, b) => (
+    rank(a) - rank(b) || verifiedRank(a) - verifiedRank(b)
+  ));
 }
 
 function audioPreferenceSatisfied(sources = [], audioPreference = 'sub') {
@@ -173,12 +180,16 @@ export class PlaybackEngine {
     idMatcher,
     healthMonitor,
     metadataEnrichment = null,
+    sourceVerifier = null,
     resultCacheTtlMs = 60_000
   }) {
     this.providers = providers;
     this.idMatcher = idMatcher;
     this.healthMonitor = healthMonitor;
     this.metadataEnrichment = metadataEnrichment;
+    // Torrent sources are probed before playback so a dead swarm is skipped
+    // instead of pinning the player on a 60-second buffer.
+    this.sourceVerifier = sourceVerifier;
     // Repeat opens (detail sheet -> player) otherwise re-run every provider.
     // Only successful resolutions are cached; failures are never sticky so a
     // newly indexed release is visible on the very next attempt.
@@ -655,7 +666,16 @@ export class PlaybackEngine {
     }
 
     if (allSources.length > 0) {
-      const rankedSources = rankSourcesByAudio(allSources, requestedAudio);
+      // Probe torrents before handing sources to the player. This is the only
+      // place it runs: availability checks stay fast, while an actual playback
+      // resolve pays a few seconds to find a source that really streams.
+      const verifiedSources = this.sourceVerifier
+        ? await this.sourceVerifier.verify(allSources, {
+            season: Number(season) || 0,
+            episode: Number(episode) || 0
+          })
+        : allSources;
+      const rankedSources = rankSourcesByAudio(verifiedSources, requestedAudio);
       // Collect languages from all providers that returned them, then fill in
       // anything only encoded on the sources (movie/series providers).
       const declaredLanguages = providerStatuses.flatMap(ps => ps.languages || []);

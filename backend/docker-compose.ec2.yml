@@ -308,8 +308,17 @@ services:
       - TORRENT_BRIDGE_INTERNAL_TOKEN=${TORRENT_BRIDGE_INTERNAL_TOKEN:-}
       - TORRENT_BRIDGE_PORT=8098
       - TORRENT_IDLE_TTL_SECONDS=${TORRENT_IDLE_TTL_SECONDS:-600}
-      - TORRENT_METADATA_TIMEOUT_MS=${TORRENT_METADATA_TIMEOUT_MS:-60000}
-      - TORRENT_MAX_ACTIVE=${TORRENT_MAX_ACTIVE:-2}
+      # Fail fast on dead magnets so the app can advance to the next ranked
+      # source instead of buffering until the Cloudflare tunnel 502s.
+      - TORRENT_METADATA_TIMEOUT_MS=${TORRENT_METADATA_TIMEOUT_MS:-12000}
+      - TORRENT_NO_PEERS_TIMEOUT_MS=${TORRENT_NO_PEERS_TIMEOUT_MS:-8000}
+      # Probe budgets are tighter than playback: they only need metadata plus a
+      # few hundred KB to prove the swarm is alive.
+      - TORRENT_PROBE_TIMEOUT_MS=${TORRENT_PROBE_TIMEOUT_MS:-9000}
+      - TORRENT_PROBE_NO_PEERS_TIMEOUT_MS=${TORRENT_PROBE_NO_PEERS_TIMEOUT_MS:-5000}
+      - TORRENT_PROBE_READ_TIMEOUT_MS=${TORRENT_PROBE_READ_TIMEOUT_MS:-5000}
+      - TORRENT_PROBE_READ_BYTES=${TORRENT_PROBE_READ_BYTES:-524288}
+      - TORRENT_MAX_ACTIVE=${TORRENT_MAX_ACTIVE:-4}
       # Keep any library temp files on the tmpfs, never the container layer.
       - TMPDIR=/data
     volumes:

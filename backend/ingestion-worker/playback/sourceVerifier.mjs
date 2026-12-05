@@ -1,0 +1,209 @@
+/**
+ * Playback source verifier.
+ *
+ * Torrent providers (Torrentio, Nyaa, AnimeTosho) only know that an indexer
+ * advertised a release. They do not know whether the swarm still has peers or
+ * whether the selected file can deliver bytes. Historically the app opened the
+ * first ranked magnet and buffered until the player gave up, which is exactly
+ * what produced the "Venom / Panchayat never starts" reports.
+ *
+ * This verifier asks the torrent bridge to fetch metadata and read a small
+ * window of the selected file. Verified sources are returned first so playback
+ * starts on something that is actually live. Failed probes are dropped when at
+ * least one source verified; if every probe failed we keep the original list so
+ * a transient bridge outage never blocks all playback.
+ */
+
+import { fetchWithTimeout } from './types.mjs';
+
+const MIN_TOKEN_LEN = 16;
+
+function isTorrentSource(source) {
+  const providerId = String(source?.sourceProviderId || '').toLowerCase();
+  if (providerId.includes('torrent')) return true;
+  return /\/api\/torrent\/(?:stream|probe)\b/i.test(String(source?.uri || ''));
+}
+
+function cacheKeyFor(source, season, episode) {
+  return [
+    String(source?.streamId || ''),
+    String(source?.uri || ''),
+    Number(season) || 0,
+    Number(episode) || 0
+  ].join('|');
+}
+
+export class SourceVerifier {
+  constructor({
+    bridgeBaseUrl = '',
+    bridgeToken = '',
+    timeoutMs = 15_000,
+    cacheTtlMs = 10 * 60 * 1000,
+    failureTtlMs = 2 * 60 * 1000,
+    concurrency = 4,
+    minVerified = 3,
+    maxProbe = 12,
+    fetchImpl = fetch
+  } = {}) {
+    this.bridgeBaseUrl = String(bridgeBaseUrl || '').trim().replace(/\/+$/, '');
+    this.bridgeToken = String(bridgeToken || '').trim();
+    this.timeoutMs = Math.max(3_000, Number(timeoutMs) || 15_000);
+    this.cacheTtlMs = Math.max(0, Number(cacheTtlMs) || 0);
+    this.failureTtlMs = Math.max(0, Number(failureTtlMs) || 0);
+    this.concurrency = Math.max(1, Math.min(8, Number(concurrency) || 4));
+    this.minVerified = Math.max(1, Number(minVerified) || 3);
+    this.maxProbe = Math.max(1, Number(maxProbe) || 12);
+    this.fetchImpl = fetchImpl;
+    this.cache = new Map();
+  }
+
+  get configured() {
+    return Boolean(this.bridgeBaseUrl) && this.bridgeToken.length >= MIN_TOKEN_LEN;
+  }
+
+  /** Build a probe URL from a provider source, preserving season/episode/fileIdx. */
+  buildProbeUrl(source) {
+    let sourceUrl;
+    try {
+      sourceUrl = new URL(String(source?.uri || ''));
+    } catch {
+      return '';
+    }
+    const magnet = sourceUrl.searchParams.get('magnet');
+    if (!magnet) return '';
+    const probeUrl = new URL(`${this.bridgeBaseUrl}/api/torrent/probe`);
+    probeUrl.searchParams.set('magnet', magnet);
+    for (const key of ['season', 'episode', 'fileIdx']) {
+      const value = sourceUrl.searchParams.get(key);
+      if (value !== null && value !== '') probeUrl.searchParams.set(key, value);
+    }
+    return probeUrl.toString();
+  }
+
+  cached(key) {
+    const entry = this.cache.get(key);
+    if (!entry) return null;
+    const ttl = entry.result.ok ? this.cacheTtlMs : this.failureTtlMs;
+    if (ttl <= 0 || Date.now() - entry.savedAt >= ttl) {
+      this.cache.delete(key);
+      return null;
+    }
+    return entry.result;
+  }
+
+  remember(key, result) {
+    if (!this.cacheTtlMs && !this.failureTtlMs) return;
+    this.cache.set(key, { result, savedAt: Date.now() });
+    if (this.cache.size > 500) {
+      const oldest = [...this.cache.entries()].sort((a, b) => a[1].savedAt - b[1].savedAt)[0];
+      if (oldest) this.cache.delete(oldest[0]);
+    }
+  }
+
+  async probe(source, { season = 0, episode = 0 } = {}) {
+    const key = cacheKeyFor(source, season, episode);
+    const cached = this.cached(key);
+    if (cached) return cached;
+
+    const probeUrl = this.buildProbeUrl(source);
+    if (!probeUrl) {
+      const result = { ok: false, reason: 'source has no magnet' };
+      this.remember(key, result);
+      return result;
+    }
+
+    const startedAt = Date.now();
+    try {
+      const response = await fetchWithTimeout(
+        this.fetchImpl,
+        probeUrl,
+        {
+          method: 'GET',
+          headers: {
+            Accept: 'application/json',
+            'X-Internal-Token': this.bridgeToken
+          }
+        },
+        this.timeoutMs
+      );
+      if (!response.ok) {
+        const result = {
+          ok: false,
+          reason: `bridge probe HTTP ${response.status}`,
+          latencyMs: Date.now() - startedAt
+        };
+        this.remember(key, result);
+        return result;
+      }
+      const payload = await response.json();
+      const result = {
+        ok: payload?.ok === true,
+        reason: String(payload?.reason || ''),
+        peers: Number(payload?.peers || 0),
+        latencyMs: Number(payload?.latencyMs || (Date.now() - startedAt))
+      };
+      this.remember(key, result);
+      return result;
+    } catch (err) {
+      const result = {
+        ok: false,
+        reason: err?.name === 'AbortError' ? 'bridge probe timed out' : (err?.message || 'bridge probe failed'),
+        latencyMs: Date.now() - startedAt
+      };
+      this.remember(key, result);
+      return result;
+    }
+  }
+
+  /**
+   * Return `sources` with verified entries first and failed entries removed
+   * when at least one source verified. Relative order inside each group is
+   * preserved so provider audio/quality ranking still wins among equals.
+   */
+  async verify(sources = [], { season = 0, episode = 0 } = {}) {
+    if (!this.configured || !Array.isArray(sources) || sources.length === 0) return sources;
+
+    const targets = sources.filter(isTorrentSource).slice(0, this.maxProbe);
+    if (targets.length === 0) return sources;
+
+    const results = new Map();
+    let verifiedCount = 0;
+
+    for (let index = 0; index < targets.length; index += this.concurrency) {
+      const batch = targets.slice(index, index + this.concurrency);
+      const settled = await Promise.allSettled(
+        batch.map((source) => this.probe(source, { season, episode }))
+      );
+      settled.forEach((entry, offset) => {
+        const source = batch[offset];
+        const result = entry.status === 'fulfilled'
+          ? entry.value
+          : { ok: false, reason: entry.reason?.message || 'probe failed' };
+        results.set(source, result);
+        if (result.ok) verifiedCount += 1;
+      });
+      if (verifiedCount >= this.minVerified) break;
+    }
+
+    const verified = [];
+    const unknown = [];
+    const failed = [];
+    for (const source of sources) {
+      const result = results.get(source);
+      if (result?.ok) {
+        verified.push({ ...source, verified: true });
+      } else if (result) {
+        failed.push({ ...source, verified: false });
+      } else {
+        unknown.push({ ...source, verified: null });
+      }
+    }
+
+    // Never turn a bridge outage into "no sources": if nothing verified, keep
+    // the provider's original list and let the app's watchdog advance.
+    if (verified.length === 0) return sources;
+    return [...verified, ...unknown];
+  }
+}
+
+export { isTorrentSource };

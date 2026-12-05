@@ -556,8 +556,14 @@ class CatalogueRepository(
         // 1. Check centralized Firestore /media/{id} + subcollections
         val cloudDetail = runCatching { fetchCloudDetail(subjectId) }.getOrNull()
         if (cloudDetail != null) {
-            // If cloud record lacks credits/seasons, attempt live enrichment from primary provider
-            val needsEnrich = cloudDetail.credits.isEmpty() && cloudDetail.seasons.isEmpty()
+            // If cloud record lacks credits/seasons, attempt live enrichment from primary provider.
+            // Episodic titles must also enrich when only the season list is
+            // missing (a cloud record can have credits but no episodes, which
+            // made currently-airing anime look empty).
+            val isEpisodic = cloudDetail.item.mediaType == MediaType.SERIES ||
+                cloudDetail.item.mediaType == MediaType.ANIME
+            val needsEnrich = (cloudDetail.credits.isEmpty() && cloudDetail.seasons.isEmpty()) ||
+                (isEpisodic && cloudDetail.seasons.isEmpty())
             if (!needsEnrich) return Result.success(cloudDetail)
             val liveEnriched = fetchLiveDetailForItem(cloudDetail.item).getOrNull()
             if (liveEnriched != null) {

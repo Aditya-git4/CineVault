@@ -118,6 +118,18 @@ function extensionOf(name = '') {
   return VIDEO_EXTENSIONS.find((ext) => lower.endsWith(ext)) || '';
 }
 
+const MIME_BY_EXTENSION = {
+  '.mp4': 'video/mp4',
+  '.m4v': 'video/mp4',
+  '.mkv': 'video/x-matroska',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime'
+};
+
+function mimeForExtension(extension = '') {
+  return MIME_BY_EXTENSION[String(extension || '').toLowerCase()] || '';
+}
+
 function codecOf(text = '') {
   const raw = String(text || '').toLowerCase();
   if (/\bx265\b|\bhevc\b/.test(raw)) return 'x265';
@@ -296,6 +308,46 @@ export class TorrentioProvider {
 
   get isConfigured() {
     return Boolean(this.baseUrl && this.torrentBridgeBaseUrl && this.hasTorrentToken);
+  }
+
+  /**
+   * Health check used by the Server diagnostics screen. The previous absence of
+   * this method made `PlaybackHealthMonitor` report
+   * "provider.checkHealth is not a function", which looked like a playback
+   * outage even when Torrentio was serving streams.
+   */
+  async checkHealth() {
+    if (!this.requestedEnabled) {
+      return { healthy: false, configured: this.isConfigured, enabled: false, message: 'Disabled via TORRENTIO_ENABLED=false' };
+    }
+    if (!this.isConfigured) {
+      return {
+        healthy: false,
+        configured: false,
+        enabled: false,
+        message: 'TORRENTIO requires TORRENT_BRIDGE_BASE_URL + a >=16-char token.'
+      };
+    }
+    const started = Date.now();
+    try {
+      const payload = await this.fetchJson(`${this.baseUrl}/stream/movie/tt0111161.json`);
+      const streams = Array.isArray(payload?.streams) ? payload.streams : [];
+      return {
+        healthy: streams.length > 0,
+        configured: true,
+        enabled: true,
+        latencyMs: Date.now() - started,
+        message: streams.length > 0 ? 'Torrentio reachable' : 'Torrentio returned no streams'
+      };
+    } catch (err) {
+      return {
+        healthy: false,
+        configured: true,
+        enabled: true,
+        latencyMs: Date.now() - started,
+        message: err?.name === 'AbortError' ? 'Torrentio timed out' : (err?.message || 'Torrentio unreachable')
+      };
+    }
   }
 
   async fetchJson(url) {
@@ -508,6 +560,9 @@ export class TorrentioProvider {
         quality: candidate.quality,
         heightPx: candidate.heightPx,
         format: candidate.extension ? candidate.extension.slice(1) : '',
+        // The bridge URL has no file extension, so pass an explicit MIME type;
+        // otherwise ExoPlayer received `UNKNOWN`/null for every Torrentio MKV.
+        mimeType: mimeForExtension(candidate.extension),
         codec: candidate.codec,
         sizeLabel: candidate.sizeMb > 0
           ? `${(candidate.sizeMb / 1024).toFixed(2)} GB`

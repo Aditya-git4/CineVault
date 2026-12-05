@@ -58,7 +58,9 @@ data class PlayerUiState(
     val activeProviderLabel: String = "",
     val isDiagnosticSample: Boolean = false,
     val streamReloadCounter: Int = 0,
-    val audioPreference: String = "sub" // "sub" or "dub"
+    val audioPreference: String = "sub", // "sub" or "dub"
+    /** Transient banner text for source failover / audio fallback. */
+    val playbackNotice: String? = null
 ) {
     val playableSources: List<PlaybackSource>
         get() = bundle?.playableSources.orEmpty()
@@ -121,6 +123,9 @@ class PlayerViewModel(
     private var cachedAlternateTitles: List<String> = emptyList()
     private var lastSavedPositionMs: Long = -1L
     private var loadJob: Job? = null
+    // Source indices already attempted for the current episode. Used by the
+    // automatic watchdog/error failover so a dead source is not retried.
+    private val triedSourceIndices = mutableSetOf<Int>()
 
     // In-memory bundle cache keyed by (mediaId, season, episode, audio) for ~3-5 min
     private data class BundleCacheKey(
@@ -160,6 +165,7 @@ class PlayerViewModel(
         alternateTitles: List<String> = emptyList()
     ) {
         loadJob?.cancel()
+        triedSourceIndices.clear()
         // `languageId` is a MovieBox/Anime language-edition subject ID. Movies
         // and series select audio through `audioPreference`, so never forward a
         // 2-letter language code as a provider subject ID.
@@ -328,7 +334,8 @@ class PlayerViewModel(
                             selectedSubtitleId = defaultSub?.id,
                             activeLanguageSubjectId = animeLanguageSubjectId ?: bundle.activeLanguageId,
                             activeProviderLabel = providerLabel,
-                            audioPreference = effectiveAudioPref
+                            audioPreference = effectiveAudioPref,
+                            playbackNotice = audioFallbackNotice(bundle, selectedSource, _uiState.value.playbackNotice)
                         )
                     }
                 }
@@ -373,7 +380,8 @@ class PlayerViewModel(
                         selectedSubtitleId = defaultSub?.id,
                         activeLanguageSubjectId = animeLanguageSubjectId ?: bundle.activeLanguageId,
                         activeProviderLabel = providerLabel,
-                        audioPreference = effectiveAudioPref
+                        audioPreference = effectiveAudioPref,
+                        playbackNotice = audioFallbackNotice(bundle, selectedSource, _uiState.value.playbackNotice)
                     )
 
                     // Store in in-memory bundle cache for seamless episode handoffs
@@ -426,9 +434,73 @@ class PlayerViewModel(
         )
     }
 
+    /**
+     * Advance to the next untried source for the current episode.
+     *
+     * Called by the player watchdog when the first frame never arrives and by
+     * the error handler / Retry button. Returns false when every source has
+     * already been attempted, so the caller can show the normal error card.
+     */
+    fun tryNextSource(currentPositionMs: Long, reason: String? = null): Boolean {
+        val state = _uiState.value
+        val sources = state.playableSources
+        if (sources.size <= 1) return false
+
+        triedSourceIndices.add(state.activeSourceIndex)
+        var nextIndex = -1
+        for (offset in 1 until sources.size) {
+            val candidate = (state.activeSourceIndex + offset) % sources.size
+            if (candidate !in triedSourceIndices) {
+                nextIndex = candidate
+                break
+            }
+        }
+        if (nextIndex < 0) return false
+
+        triedSourceIndices.add(nextIndex)
+        val source = sources[nextIndex]
+        val playbackUrl = playbackRepository.applyRoutingMode(source, cachedConfig, state.routingMode)
+        _uiState.value = state.copy(
+            activeSourceIndex = nextIndex,
+            activePlaybackUrl = playbackUrl,
+            activeMimeType = if (state.routingMode == StreamRoutingMode.DIRECT) source.format.mimeType else null,
+            activeHeaders = buildHeaders(source, cachedConfig),
+            resumePositionMs = currentPositionMs.coerceAtLeast(0L),
+            activeProviderLabel = source.providerName.ifBlank { state.activeProviderLabel },
+            error = null,
+            errorDetailHint = "",
+            streamReloadCounter = state.streamReloadCounter + 1,
+            playbackNotice = reason?.let { "Switched source: $it" } ?: "Switched to another source"
+        )
+        return true
+    }
+
+    fun clearPlaybackNotice() {
+        if (_uiState.value.playbackNotice != null) {
+            _uiState.value = _uiState.value.copy(playbackNotice = null)
+        }
+    }
+
+    private fun audioFallbackNotice(
+        bundle: PlaybackBundle,
+        source: PlaybackSource,
+        existing: String?
+    ): String? {
+        if (bundle.requestedAudioAvailable) return existing
+        val label = source.audioDisplayLabel.ifBlank { source.language }
+        return if (label.isBlank()) {
+            "Requested audio isn't available for this title — playing another audio track."
+        } else {
+            "Requested audio isn't available for this title — playing $label."
+        }
+    }
+
     fun selectQuality(index: Int, currentPositionMs: Long) {
         val state = _uiState.value
         val source = state.playableSources.getOrNull(index) ?: return
+        // A manual choice starts a fresh failover sequence from that source.
+        triedSourceIndices.clear()
+        triedSourceIndices.add(index)
         val playbackUrl = playbackRepository.applyRoutingMode(source, cachedConfig, state.routingMode)
         _uiState.value = state.copy(
             activeSourceIndex = index,
@@ -436,7 +508,8 @@ class PlayerViewModel(
             activeMimeType = if (state.routingMode == StreamRoutingMode.DIRECT) source.format.mimeType else null,
             activeHeaders = buildHeaders(source, cachedConfig),
             resumePositionMs = currentPositionMs.coerceAtLeast(0L),
-            error = null
+            error = null,
+            playbackNotice = null
         )
         viewModelScope.launch {
             serverConfigRepository.updatePlaybackPreferences(preferredQuality = source.qualityLabel)
@@ -469,6 +542,8 @@ class PlayerViewModel(
         }
         if (localIndex != null) {
             val source = state.playableSources[localIndex]
+            triedSourceIndices.clear()
+            triedSourceIndices.add(localIndex)
             val playbackUrl = playbackRepository.applyRoutingMode(source, cachedConfig, state.routingMode)
             _uiState.value = state.copy(
                 activeSourceIndex = localIndex,
@@ -778,21 +853,26 @@ class PlayerViewModel(
             }
         }
 
-        if (preferredQuality.equals("AUTO", ignoreCase = true)) return candidateIndices.first()
+        // A bridge-verified source is more valuable than an exact quality
+        // match on an unverified one; quality still decides among verified.
+        val playablePool = candidateIndices.filter { sources[it].verified == true }
+            .ifEmpty { candidateIndices }
 
-        val exactIdx = candidateIndices.firstOrNull {
+        if (preferredQuality.equals("AUTO", ignoreCase = true)) return playablePool.first()
+
+        val exactIdx = playablePool.firstOrNull {
             sources[it].qualityLabel.equals(preferredQuality, ignoreCase = true)
         }
         if (exactIdx != null) return exactIdx
 
         val targetHeight = preferredQuality.filter { it.isDigit() }.toIntOrNull()
         if (targetHeight != null) {
-            val closestIdx = candidateIndices.minByOrNull { idx ->
+            val closestIdx = playablePool.minByOrNull { idx ->
                 kotlin.math.abs(sources[idx].heightPx - targetHeight)
             }
             if (closestIdx != null) return closestIdx
         }
-        return candidateIndices.first()
+        return playablePool.first()
     }
 
     private fun pickDefaultSubtitle(tracks: List<SubtitleTrack>, preferredLang: String): SubtitleTrack? {

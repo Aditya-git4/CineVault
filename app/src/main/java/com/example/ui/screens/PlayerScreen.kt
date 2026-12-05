@@ -180,6 +180,9 @@ fun PlayerScreen(
     var durationMs by remember { mutableLongStateOf(0L) }
     var playerError by remember { mutableStateOf<String?>(null) }
     var isExpiredUrlError by remember { mutableStateOf(false) }
+    // Set once the current source reaches STATE_READY; the 15s watchdog uses
+    // it to distinguish a slow-but-working source from a dead one.
+    var playbackStarted by remember { mutableStateOf(false) }
     var activeSheet by remember { mutableStateOf<PlayerSheet?>(null) }
     var isLandscape by remember { mutableStateOf(false) }
     var resizeMode by remember { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
@@ -246,6 +249,7 @@ fun PlayerScreen(
         playerError = null
         isExpiredUrlError = false
         isBuffering = true
+        playbackStarted = false
 
         val subtitleConfigs = state.bundle?.subtitles.orEmpty().map { track ->
             MediaItem.SubtitleConfiguration.Builder(Uri.parse(track.url))
@@ -274,6 +278,25 @@ fun PlayerScreen(
         }
         exoPlayer.prepare()
         exoPlayer.playWhenReady = true
+    }
+
+    // First-frame watchdog: a dead magnet can buffer forever without ever
+    // raising a player error. After 15s without STATE_READY, advance to the
+    // next ranked source automatically instead of leaving the user staring at
+    // a spinner.
+    LaunchedEffect(state.activePlaybackUrl, state.streamReloadCounter) {
+        if (state.activePlaybackUrl.isBlank()) return@LaunchedEffect
+        delay(15_000L)
+        if (!playbackStarted && playerError == null && state.error == null) {
+            val advanced = viewModel.tryNextSource(
+                currentPositionMs = currentPosMs,
+                reason = "previous source did not start"
+            )
+            if (!advanced) {
+                isBuffering = false
+                playerError = "This source took too long to start. Tap Retry to refresh or pick another source."
+            }
+        }
     }
 
     // Apply playback speed updates immediately
@@ -360,6 +383,7 @@ fun PlayerScreen(
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
+                if (playing) playbackStarted = true
                 if (!playing && exoPlayer.duration > 0L) {
                     viewModel.saveProgressCheckpoint(exoPlayer.currentPosition, exoPlayer.duration, force = true)
                 }
@@ -368,6 +392,7 @@ fun PlayerScreen(
             override fun onPlaybackStateChanged(playbackState: Int) {
                 isBuffering = playbackState == Player.STATE_BUFFERING
                 if (playbackState == Player.STATE_READY) {
+                    playbackStarted = true
                     durationMs = exoPlayer.duration.coerceAtLeast(0L)
                 } else if (playbackState == Player.STATE_ENDED && exoPlayer.duration > 0L) {
                     viewModel.saveProgressCheckpoint(exoPlayer.duration, exoPlayer.duration, force = true)
@@ -382,6 +407,18 @@ fun PlayerScreen(
 
             override fun onPlayerError(error: PlaybackException) {
                 isBuffering = false
+                // IO/HTTP/decoder failures are usually source-specific. Try the
+                // next ranked source before showing the error card.
+                val advanced = viewModel.tryNextSource(
+                    currentPositionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
+                    reason = "previous source failed"
+                )
+                if (advanced) {
+                    playerError = null
+                    isExpiredUrlError = false
+                    isBuffering = true
+                    return
+                }
                 val httpCodeError = error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
                     error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED
                 isExpiredUrlError = httpCodeError
@@ -444,6 +481,14 @@ fun PlayerScreen(
 
     BackHandler(onBack = handleExit)
 
+    // Auto-dismiss failover / audio-fallback notices.
+    LaunchedEffect(state.playbackNotice) {
+        if (state.playbackNotice != null) {
+            delay(6_000L)
+            viewModel.clearPlaybackNotice()
+        }
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -493,6 +538,27 @@ fun PlayerScreen(
             }
         }
 
+        // Transient notice for automatic source switching or audio fallback.
+        val notice = state.playbackNotice
+        if (notice != null && !state.isLoading) {
+            Surface(
+                shape = MaterialTheme.shapes.medium,
+                color = Color.Black.copy(alpha = 0.78f),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(top = 64.dp, start = 16.dp, end = 16.dp)
+                    .testTag("player_playback_notice")
+            ) {
+                Text(
+                    text = notice,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color.White,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                )
+            }
+        }
+
         // Error State with fresh stream reload, Proxy, and Compat fallbacks
         val combinedError = state.error ?: playerError
         if (combinedError != null) {
@@ -535,7 +601,10 @@ fun PlayerScreen(
                             onClick = {
                                 playerError = null
                                 isExpiredUrlError = false
-                                viewModel.refreshExpiredStream(currentPosMs)
+                                // Retry advances to the next source first; only
+                                // reload the same episode when none remain.
+                                val advanced = viewModel.tryNextSource(currentPosMs, "retry")
+                                if (!advanced) viewModel.refreshExpiredStream(currentPosMs)
                             },
                             modifier = Modifier
                                 .height(48.dp)

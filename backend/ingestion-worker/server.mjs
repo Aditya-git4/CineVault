@@ -17,6 +17,7 @@ import { TuiProvider } from './playback/providers/tuiProvider.mjs';
 import { JellyfinProvider } from './playback/providers/jellyfinProvider.mjs';
 import { MetadataEnrichmentProvider } from './playback/providers/metadataEnrichmentProvider.mjs';
 import { PlaybackHealthMonitor } from './playback/healthMonitor.mjs';
+import { SourceVerifier } from './playback/sourceVerifier.mjs';
 import { PlaybackEngine } from './playback/playbackEngine.mjs';
 import { PlaybackRelay } from './playback/relay.mjs';
 import { PersonalMediaService } from './playback/personalMediaService.mjs';
@@ -437,11 +438,20 @@ export async function createCineVaultBackend(options = {}) {
   });
 
   const healthMonitor = options.healthMonitor || new PlaybackHealthMonitor(providers);
+  const sourceVerifier = options.sourceVerifier || new SourceVerifier({
+    bridgeBaseUrl: env.TORRENT_BRIDGE_BASE_URL || '',
+    bridgeToken: env.TORRENT_BRIDGE_INTERNAL_TOKEN || '',
+    timeoutMs: Number(env.TORRENT_PROBE_HTTP_TIMEOUT_MS || 15000),
+    concurrency: Number(env.TORRENT_PROBE_CONCURRENCY || 4),
+    minVerified: Number(env.TORRENT_PROBE_MIN_VERIFIED || 3),
+    maxProbe: Number(env.TORRENT_PROBE_MAX_SOURCES || 12)
+  });
   const playbackEngine = options.playbackEngine || new PlaybackEngine({
     providers,
     idMatcher,
     healthMonitor,
     metadataEnrichment,
+    sourceVerifier,
     // Repeat opens of the same episode are served from a very short cache.
     // 0 disables it; failures are never cached.
     resultCacheTtlMs: Number(env.PLAYBACK_RESULT_CACHE_TTL_MS ?? 60_000)
@@ -1011,6 +1021,7 @@ export async function createCineVaultBackend(options = {}) {
     server: http.createServer(handler),
     playbackEngine,
     healthMonitor,
+    sourceVerifier,
     providers,
     idMatcher,
     metadataEnrichment,

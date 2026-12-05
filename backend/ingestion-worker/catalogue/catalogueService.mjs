@@ -51,6 +51,7 @@ const ANILIST_SUMMARY_FIELDS = `
   season
   seasonYear
   episodes
+  nextAiringEpisode { episode airingAt timeUntilAiring }
   duration
   countryOfOrigin
   genres
@@ -899,7 +900,14 @@ export class CatalogueService {
       }
 
       // Enrich anime episode titles from Jikan v4 when MAL ID is available (non-fatal)
-      const totalEpisodes = Number(m.episodes || 0);
+      // AniList leaves `episodes` null for currently airing shows. The next
+      // airing episode number tells us how many have already aired, which is
+      // the difference between "Black Clover has no episodes" and a usable
+      // season list.
+      const nextAiringEpisode = Number(m?.nextAiringEpisode?.episode || 0);
+      const airedEpisodes = nextAiringEpisode > 1 ? nextAiringEpisode - 1 : 0;
+      const declaredEpisodes = Number(m.episodes || 0);
+      const totalEpisodes = declaredEpisodes > 0 ? declaredEpisodes : airedEpisodes;
       const durationMin = Number(m.duration || 0);
       const malId = summary.externalIds?.malId || '';
       let jikanEpisodes = [];
@@ -932,7 +940,11 @@ export class CatalogueService {
         });
         seasons.push({
           seasonNumber: 1,
-          label: totalEpisodes > 100 ? `Episodes (1–100 of ${totalEpisodes})` : `Episodes (${count})`,
+          label: declaredEpisodes > 100
+            ? `Episodes (1–100 of ${declaredEpisodes})`
+            : declaredEpisodes > 0
+              ? `Episodes (${count})`
+              : `Episodes (${count} aired)`,
           overview: '',
           posterUrl: summary.posterUrl,
           airDate: summary.releaseDate,

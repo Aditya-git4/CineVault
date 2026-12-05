@@ -843,6 +843,9 @@ class MovieBoxPlaybackProvider(
                 val size = firstString(obj, "sizeLabel", "size", "sizeText")
                 val streamId = firstString(obj, "streamId", "id", "stream_id")
                 val srcProvider = firstString(obj, "provider").ifBlank { bundleProvider }
+                val verified = (obj["verified"] as? JsonPrimitive)
+                    ?.contentOrNull
+                    ?.toBooleanStrictOrNull()
                 val drmProtected = obj.bool("drm", false) ||
                     obj.bool("isDrmProtected", false) ||
                     obj.bool("drmProtected", false) ||
@@ -878,6 +881,7 @@ class MovieBoxPlaybackProvider(
                         sizeLabel = size,
                         headers = itemHeaders,
                         streamId = streamId,
+                        verified = verified,
                         isDrmProtected = drmProtected,
                         providerName = srcProvider,
                         introSkipStartMs = introStartMs,
@@ -918,8 +922,13 @@ class MovieBoxPlaybackProvider(
 
         val subtitles = (parseSubtitleTracksFromObject(container, baseUrl) + nestedSubtitles).distinctBy { it.url }
         val languages = parseLanguagesFromObject(container, container, container, resolvedMbId)
+        // Keep bridge-verified sources ahead of unverified ones, then preserve
+        // the previous quality ordering inside each group.
         val sortedSources = sources.distinctBy { it.url }
-            .sortedByDescending { if (it.heightPx > 0) it.heightPx else qualityRank(it.qualityLabel) }
+            .sortedWith(
+                compareByDescending<PlaybackSource> { it.verified == true }
+                    .thenByDescending { if (it.heightPx > 0) it.heightPx else qualityRank(it.qualityLabel) }
+            )
 
         return PlaybackBundle(
             canonicalMediaId = canonicalMediaId,
@@ -931,7 +940,8 @@ class MovieBoxPlaybackProvider(
             languages = languages,
             activeLanguageId = languages.firstOrNull()?.id.orEmpty(),
             resolvedVia = resolvedVia,
-            providerName = sortedSources.firstOrNull()?.providerName?.ifBlank { bundleProvider } ?: bundleProvider
+            providerName = sortedSources.firstOrNull()?.providerName?.ifBlank { bundleProvider } ?: bundleProvider,
+            requestedAudioAvailable = container.bool("requestedAudioAvailable", true)
         )
     }
 
