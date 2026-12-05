@@ -38,6 +38,11 @@ export class SourceVerifier {
     bridgeBaseUrl = '',
     bridgeToken = '',
     timeoutMs = 15_000,
+    // Total budget for one resolve. The app is waiting on this request, so a
+    // slow/dead swarm must not add 3 x 9s of probe time before the player can
+    // even start. Sources that are not probed in time stay unverified and keep
+    // their provider ranking behind anything that did verify.
+    deadlineMs = 8_000,
     cacheTtlMs = 10 * 60 * 1000,
     failureTtlMs = 2 * 60 * 1000,
     concurrency = 4,
@@ -48,6 +53,7 @@ export class SourceVerifier {
     this.bridgeBaseUrl = String(bridgeBaseUrl || '').trim().replace(/\/+$/, '');
     this.bridgeToken = String(bridgeToken || '').trim();
     this.timeoutMs = Math.max(3_000, Number(timeoutMs) || 15_000);
+    this.deadlineMs = Math.max(1_000, Number(deadlineMs) || 8_000);
     this.cacheTtlMs = Math.max(0, Number(cacheTtlMs) || 0);
     this.failureTtlMs = Math.max(0, Number(failureTtlMs) || 0);
     this.concurrency = Math.max(1, Math.min(8, Number(concurrency) || 4));
@@ -100,7 +106,7 @@ export class SourceVerifier {
     }
   }
 
-  async probe(source, { season = 0, episode = 0 } = {}) {
+  async probe(source, { season = 0, episode = 0, timeoutMs = this.timeoutMs } = {}) {
     const key = cacheKeyFor(source, season, episode);
     const cached = this.cached(key);
     if (cached) return cached;
@@ -124,7 +130,7 @@ export class SourceVerifier {
             'X-Internal-Token': this.bridgeToken
           }
         },
-        this.timeoutMs
+        timeoutMs
       );
       if (!response.ok) {
         const result = {
@@ -168,11 +174,17 @@ export class SourceVerifier {
 
     const results = new Map();
     let verifiedCount = 0;
+    const startedAt = Date.now();
 
     for (let index = 0; index < targets.length; index += this.concurrency) {
+      const remaining = this.deadlineMs - (Date.now() - startedAt);
+      // Leave a little room for the response to serialise; probing with less
+      // than a second left cannot produce a trustworthy verdict anyway.
+      if (remaining < 1_000) break;
       const batch = targets.slice(index, index + this.concurrency);
+      const probeTimeout = Math.min(this.timeoutMs, Math.max(1_000, remaining));
       const settled = await Promise.allSettled(
-        batch.map((source) => this.probe(source, { season, episode }))
+        batch.map((source) => this.probe(source, { season, episode, timeoutMs: probeTimeout }))
       );
       settled.forEach((entry, offset) => {
         const source = batch[offset];

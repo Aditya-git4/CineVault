@@ -103,6 +103,47 @@ test('verify caches successful probes', async () => {
   assert.equal(calls, 1);
 });
 
+test('verify stops probing at the deadline and keeps unprobed sources', async () => {
+  let calls = 0;
+  const fetchImpl = (url, options) => {
+    calls += 1;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => resolve(jsonResponse({ ok: true, peers: 3 })), 5_000);
+      options.signal?.addEventListener('abort', () => {
+        clearTimeout(timer);
+        const err = new Error('aborted');
+        err.name = 'AbortError';
+        reject(err);
+      }, { once: true });
+    });
+  };
+  const verifier = new SourceVerifier({
+    bridgeBaseUrl: 'http://bridge.local',
+    bridgeToken: TOKEN,
+    fetchImpl,
+    deadlineMs: 1_000,
+    concurrency: 2,
+    minVerified: 3,
+    maxProbe: 6
+  });
+
+  const sources = [
+    bridgeSource(HASH_A),
+    bridgeSource(HASH_B),
+    bridgeSource(HASH_C),
+    bridgeSource('d'.repeat(40))
+  ];
+  const started = Date.now();
+  const result = await verifier.verify(sources, { season: 1, episode: 1 });
+  const elapsed = Date.now() - started;
+
+  assert.ok(elapsed < 3_000, `verify took ${elapsed}ms`);
+  // Only the first batch was attempted; the rest never reached the bridge.
+  assert.equal(calls, 2);
+  // Nothing verified, so the provider's original list is preserved.
+  assert.deepEqual(result.map((source) => source.uri), sources.map((source) => source.uri));
+});
+
 test('verify is a no-op when the bridge token is missing', async () => {
   const verifier = new SourceVerifier({
     bridgeBaseUrl: 'http://bridge.local',
