@@ -37,26 +37,25 @@ export class SourceVerifier {
   constructor({
     bridgeBaseUrl = '',
     bridgeToken = '',
-    timeoutMs = 15_000,
-    // Total budget for one resolve. The app is waiting on this request, so a
-    // slow/dead swarm must not add 3 x 9s of probe time before the player can
-    // even start. Sources that are not probed in time stay unverified and keep
-    // their provider ranking behind anything that did verify.
-    deadlineMs = 14_000,
+    timeoutMs = 20_000,
+    // Total budget for one resolve. The verifier probes the whole result set in
+    // parallel, so this is a safety cap rather than the expected wait: dead
+    // magnets fail at ~5s and slow ones at the bridge's 12s metadata timeout.
+    deadlineMs = 20_000,
     cacheTtlMs = 10 * 60 * 1000,
     failureTtlMs = 2 * 60 * 1000,
-    concurrency = 4,
+    concurrency = 8,
     minVerified = 3,
     maxProbe = 12,
     fetchImpl = fetch
   } = {}) {
     this.bridgeBaseUrl = String(bridgeBaseUrl || '').trim().replace(/\/+$/, '');
     this.bridgeToken = String(bridgeToken || '').trim();
-    this.timeoutMs = Math.max(3_000, Number(timeoutMs) || 15_000);
-    this.deadlineMs = Math.max(1_000, Number(deadlineMs) || 8_000);
+    this.timeoutMs = Math.max(3_000, Number(timeoutMs) || 20_000);
+    this.deadlineMs = Math.max(1_000, Number(deadlineMs) || 20_000);
     this.cacheTtlMs = Math.max(0, Number(cacheTtlMs) || 0);
     this.failureTtlMs = Math.max(0, Number(failureTtlMs) || 0);
-    this.concurrency = Math.max(1, Math.min(8, Number(concurrency) || 4));
+    this.concurrency = Math.max(1, Math.min(8, Number(concurrency) || 8));
     this.minVerified = Math.max(1, Number(minVerified) || 3);
     this.maxProbe = Math.max(1, Number(maxProbe) || 12);
     this.fetchImpl = fetchImpl;

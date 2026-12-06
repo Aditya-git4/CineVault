@@ -441,9 +441,9 @@ export async function createCineVaultBackend(options = {}) {
   const sourceVerifier = options.sourceVerifier || new SourceVerifier({
     bridgeBaseUrl: env.TORRENT_BRIDGE_BASE_URL || '',
     bridgeToken: env.TORRENT_BRIDGE_INTERNAL_TOKEN || '',
-    timeoutMs: Number(env.TORRENT_PROBE_HTTP_TIMEOUT_MS || 15000),
-    deadlineMs: Number(env.TORRENT_PROBE_DEADLINE_MS || 14000),
-    concurrency: Number(env.TORRENT_PROBE_CONCURRENCY || 4),
+    timeoutMs: Number(env.TORRENT_PROBE_HTTP_TIMEOUT_MS || 20000),
+    deadlineMs: Number(env.TORRENT_PROBE_DEADLINE_MS || 20000),
+    concurrency: Number(env.TORRENT_PROBE_CONCURRENCY || 8),
     minVerified: Number(env.TORRENT_PROBE_MIN_VERIFIED || 3),
     maxProbe: Number(env.TORRENT_PROBE_MAX_SOURCES || 12)
   });

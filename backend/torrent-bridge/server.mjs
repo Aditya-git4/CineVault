@@ -46,14 +46,14 @@ const METADATA_TIMEOUT_MS = Math.max(4_000, Number(process.env.TORRENT_METADATA_
 const NO_PEERS_TIMEOUT_MS = Math.max(3_000, Number(process.env.TORRENT_NO_PEERS_TIMEOUT_MS || 8000));
 // The probe endpoint is deliberately tighter than playback: it exists so the
 // backend can rank verified sources before the app ever opens a stream.
-const PROBE_TIMEOUT_MS = Math.max(3_000, Number(process.env.TORRENT_PROBE_TIMEOUT_MS || 9000));
+const PROBE_TIMEOUT_MS = Math.max(3_000, Number(process.env.TORRENT_PROBE_TIMEOUT_MS || 12000));
 const PROBE_NO_PEERS_TIMEOUT_MS = Math.max(2_000, Number(process.env.TORRENT_PROBE_NO_PEERS_TIMEOUT_MS || 5000));
-const PROBE_READ_TIMEOUT_MS = Math.max(2_000, Number(process.env.TORRENT_PROBE_READ_TIMEOUT_MS || 5000));
+const PROBE_READ_TIMEOUT_MS = Math.max(2_000, Number(process.env.TORRENT_PROBE_READ_TIMEOUT_MS || 6000));
 const PROBE_READ_BYTES = Math.max(64 * 1024, Number(process.env.TORRENT_PROBE_READ_BYTES || 512 * 1024));
 // Each active torrent can keep pieces on the tmpfs, so bound how many exist at
-// once. Four allows a verified source plus a prefetched next episode while
-// still leaving headroom on the 8 GB host.
-const MAX_ACTIVE_TORRENTS = Math.max(1, Number(process.env.TORRENT_MAX_ACTIVE || 4));
+// once. Eight lets the verifier probe a whole Torrentio result set in parallel;
+// probes stop downloading after their first bytes and dead sessions are evicted.
+const MAX_ACTIVE_TORRENTS = Math.max(1, Number(process.env.TORRENT_MAX_ACTIVE || 8));
 // WebTorrent writes pieces through an fs chunk store; keep them on the tmpfs
 // mount so a runaway download cannot fill the container's writable layer.
 const DOWNLOAD_DIR = String(process.env.TORRENT_DOWNLOAD_DIR || '/data');
