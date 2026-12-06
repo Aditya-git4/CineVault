@@ -42,7 +42,7 @@ export class SourceVerifier {
     // slow/dead swarm must not add 3 x 9s of probe time before the player can
     // even start. Sources that are not probed in time stay unverified and keep
     // their provider ranking behind anything that did verify.
-    deadlineMs = 8_000,
+    deadlineMs = 14_000,
     cacheTtlMs = 10 * 60 * 1000,
     failureTtlMs = 2 * 60 * 1000,
     concurrency = 4,
