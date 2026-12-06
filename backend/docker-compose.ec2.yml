@@ -318,6 +318,9 @@ services:
       - TORRENT_PROBE_NO_PEERS_TIMEOUT_MS=${TORRENT_PROBE_NO_PEERS_TIMEOUT_MS:-8000}
       - TORRENT_PROBE_READ_TIMEOUT_MS=${TORRENT_PROBE_READ_TIMEOUT_MS:-6000}
       - TORRENT_PROBE_READ_BYTES=${TORRENT_PROBE_READ_BYTES:-524288}
+      # Reuse a recent "this file delivered bytes" verdict instead of
+      # re-discovering peers on an idle warm session.
+      - TORRENT_PROBE_CACHE_TTL_MS=${TORRENT_PROBE_CACHE_TTL_MS:-300000}
       - TORRENT_MAX_ACTIVE=${TORRENT_MAX_ACTIVE:-8}
       # Keep any library temp files on the tmpfs, never the container layer.
       - TMPDIR=/data

@@ -9,9 +9,11 @@
  *
  * This verifier asks the torrent bridge to fetch metadata and read a small
  * window of the selected file. Verified sources are returned first so playback
- * starts on something that is actually live. Failed probes are dropped when at
- * least one source verified; if every probe failed we keep the original list so
- * a transient bridge outage never blocks all playback.
+ * starts on something that is actually live. Sources whose swarm returned
+ * metadata but were too slow to deliver bytes come next (they are alive, just
+ * slow to ramp up); sources with no peers are dropped when a live alternative
+ * exists. If every probe failed we keep the original list so a transient
+ * bridge outage never blocks all playback.
  */
 
 import { fetchWithTimeout } from './types.mjs';
@@ -143,6 +145,7 @@ export class SourceVerifier {
       const payload = await response.json();
       const result = {
         ok: payload?.ok === true,
+        alive: payload?.alive === true,
         reason: String(payload?.reason || ''),
         peers: Number(payload?.peers || 0),
         latencyMs: Number(payload?.latencyMs || (Date.now() - startedAt))
@@ -197,12 +200,15 @@ export class SourceVerifier {
     }
 
     const verified = [];
+    const alive = [];
     const unknown = [];
     const failed = [];
     for (const source of sources) {
       const result = results.get(source);
       if (result?.ok) {
         verified.push({ ...source, verified: true });
+      } else if (result?.alive) {
+        alive.push({ ...source, verified: null, alive: true });
       } else if (result) {
         failed.push({ ...source, verified: false });
       } else {
@@ -212,8 +218,12 @@ export class SourceVerifier {
 
     // Never turn a bridge outage into "no sources": if nothing verified, keep
     // the provider's original list and let the app's watchdog advance.
-    if (verified.length === 0) return sources;
-    return [...verified, ...unknown];
+    if (verified.length === 0 && alive.length === 0) return sources;
+    // Prefer streams that delivered bytes, then swarms that at least returned
+    // metadata, then sources the deadline did not reach. Hard failures are
+    // dropped so the player never starts on a magnet with no peers.
+    if (verified.length > 0) return [...verified, ...alive, ...unknown];
+    return [...alive, ...unknown];
   }
 }
 

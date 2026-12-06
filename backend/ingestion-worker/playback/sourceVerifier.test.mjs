@@ -144,6 +144,31 @@ test('verify stops probing at the deadline and keeps unprobed sources', async ()
   assert.deepEqual(result.map((source) => source.uri), sources.map((source) => source.uri));
 });
 
+test('verify ranks metadata-alive sources above dead ones', async () => {
+  const fetchImpl = async (url) => {
+    if (String(url).includes(HASH_A)) {
+      return jsonResponse({ ok: false, alive: true, reason: 'torrent data timed out', peers: 0, latencyMs: 6000 });
+    }
+    return jsonResponse({ ok: false, reason: 'torrent has no peers', latencyMs: 8000 });
+  };
+  const verifier = new SourceVerifier({
+    bridgeBaseUrl: 'http://bridge.local',
+    bridgeToken: TOKEN,
+    fetchImpl,
+    minVerified: 3,
+    concurrency: 4
+  });
+
+  const alive = bridgeSource(HASH_A);
+  const dead = bridgeSource(HASH_B);
+  const result = await verifier.verify([dead, alive], { season: 1, episode: 1 });
+
+  assert.equal(result.length, 1);
+  assert.equal(result[0].uri, alive.uri);
+  assert.equal(result[0].verified, null);
+  assert.equal(result[0].alive, true);
+});
+
 test('verify is a no-op when the bridge token is missing', async () => {
   const verifier = new SourceVerifier({
     bridgeBaseUrl: 'http://bridge.local',

@@ -50,6 +50,10 @@ const PROBE_TIMEOUT_MS = Math.max(3_000, Number(process.env.TORRENT_PROBE_TIMEOU
 const PROBE_NO_PEERS_TIMEOUT_MS = Math.max(2_000, Number(process.env.TORRENT_PROBE_NO_PEERS_TIMEOUT_MS || 8000));
 const PROBE_READ_TIMEOUT_MS = Math.max(2_000, Number(process.env.TORRENT_PROBE_READ_TIMEOUT_MS || 6000));
 const PROBE_READ_BYTES = Math.max(64 * 1024, Number(process.env.TORRENT_PROBE_READ_BYTES || 512 * 1024));
+// How long a probe verdict stays reusable for the same file. Warm sessions can
+// briefly show zero peers after a probe deselects its pieces; remembering that
+// the file delivered bytes keeps a later resolve from mislabelling it dead.
+const PROBE_CACHE_TTL_MS = Math.max(30_000, Number(process.env.TORRENT_PROBE_CACHE_TTL_MS || 300_000));
 // Each active torrent can keep pieces on the tmpfs, so bound how many exist at
 // once. Eight lets the verifier probe a whole Torrentio result set in parallel;
 // probes stop downloading after their first bytes and dead sessions are evicted.
@@ -556,6 +560,7 @@ async function handleProbe(req, res, url) {
   let session;
   let releaseProbe = null;
   let failed = false;
+  let metadataReady = false;
   try {
     const added = await getOrAddTorrent(magnet);
     session = added.session;
@@ -569,10 +574,41 @@ async function handleProbe(req, res, url) {
       session.activeReaders = Math.max(0, Number(session.activeReaders || 1) - 1);
     };
 
+    const probeKey = `${season}|${episode}|${Number.isInteger(fileIdx) ? fileIdx : ''}`;
+    // A session that recently delivered bytes for this exact file does not need
+    // to re-discover peers. Deselecting pieces after a probe can leave a warm
+    // torrent temporarily at zero peers, which used to turn a second resolve
+    // into a false "dead source" verdict.
+    if (
+      session.verifiedKey === probeKey
+      && Date.now() - Number(session.verifiedAt || 0) < PROBE_CACHE_TTL_MS
+    ) {
+      const cachedFile = pickVideoFile(session.torrent, {
+        season,
+        episode,
+        fileIdx: Number.isInteger(fileIdx) && fileIdx >= 0 ? fileIdx : null
+      });
+      if (cachedFile && Number(cachedFile.length) <= MAX_FILE_BYTES) {
+        return sendJson(res, 200, {
+          ok: true,
+          cached: true,
+          infoHash: session.infoHash,
+          peers: Number(session.torrent.numPeers || 0),
+          latencyMs: Date.now() - startedAt,
+          file: {
+            name: cachedFile.name,
+            length: Number(cachedFile.length) || 0,
+            mimeType: MIME_BY_EXT[extOf(cachedFile.name)] || 'application/octet-stream'
+          }
+        });
+      }
+    }
+
     await waitForMetadata(session.torrent, {
       timeoutMs: PROBE_TIMEOUT_MS,
       noPeersMs: PROBE_NO_PEERS_TIMEOUT_MS
     });
+    metadataReady = true;
 
     const file = pickVideoFile(session.torrent, {
       season,
@@ -601,6 +637,8 @@ async function handleProbe(req, res, url) {
     }
 
     await readFirstBytes(file);
+    session.verifiedAt = Date.now();
+    session.verifiedKey = `${season}|${episode}|${Number.isInteger(fileIdx) ? fileIdx : ''}`;
     return sendJson(res, 200, {
       ok: true,
       infoHash: session.infoHash,
@@ -618,6 +656,10 @@ async function handleProbe(req, res, url) {
     const capacity = err?.code === 'BRIDGE_CAPACITY';
     return sendJson(res, 200, {
       ok: false,
+      // Metadata success proves the swarm is alive even when the first bytes
+      // are slower than the probe window. Callers rank these ahead of sources
+      // that never found a peer, so failover does not start with a dead magnet.
+      alive: metadataReady,
       reason: capacity ? 'bridge at capacity' : (err?.message || String(err)),
       latencyMs: Date.now() - startedAt
     });
