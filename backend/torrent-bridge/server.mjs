@@ -47,7 +47,7 @@ const NO_PEERS_TIMEOUT_MS = Math.max(3_000, Number(process.env.TORRENT_NO_PEERS_
 // The probe endpoint is deliberately tighter than playback: it exists so the
 // backend can rank verified sources before the app ever opens a stream.
 const PROBE_TIMEOUT_MS = Math.max(3_000, Number(process.env.TORRENT_PROBE_TIMEOUT_MS || 12000));
-const PROBE_NO_PEERS_TIMEOUT_MS = Math.max(2_000, Number(process.env.TORRENT_PROBE_NO_PEERS_TIMEOUT_MS || 5000));
+const PROBE_NO_PEERS_TIMEOUT_MS = Math.max(2_000, Number(process.env.TORRENT_PROBE_NO_PEERS_TIMEOUT_MS || 8000));
 const PROBE_READ_TIMEOUT_MS = Math.max(2_000, Number(process.env.TORRENT_PROBE_READ_TIMEOUT_MS || 6000));
 const PROBE_READ_BYTES = Math.max(64 * 1024, Number(process.env.TORRENT_PROBE_READ_BYTES || 512 * 1024));
 // Each active torrent can keep pieces on the tmpfs, so bound how many exist at
