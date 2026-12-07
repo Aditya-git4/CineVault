@@ -7,6 +7,7 @@ import android.content.ContextWrapper
 import android.content.pm.ActivityInfo
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import android.util.Rational
 import android.view.ViewGroup
 import androidx.activity.compose.BackHandler
@@ -78,6 +79,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -107,6 +109,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -118,10 +121,15 @@ import com.example.data.model.MediaType
 import com.example.data.model.StreamRoutingMode
 import com.example.data.playback.AudioTrackOption
 import com.example.data.playback.EpisodeNavItem
+import com.example.data.playback.FailoverPolicy
 import com.example.data.playback.PlaybackAvailabilityState
+import com.example.data.playback.PlaybackFailureKind
+import com.example.data.playback.StartupDecision
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.viewmodel.PlayerViewModel
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import java.util.Locale
 
@@ -180,9 +188,24 @@ fun PlayerScreen(
     var durationMs by remember { mutableLongStateOf(0L) }
     var playerError by remember { mutableStateOf<String?>(null) }
     var isExpiredUrlError by remember { mutableStateOf(false) }
-    // Set once the current source reaches STATE_READY; the 15s watchdog uses
-    // it to distinguish a slow-but-working source from a dead one.
+    // Set once the current source reaches STATE_READY; the startup watchdog
+    // uses it to distinguish a slow-but-working source from a dead one.
     var playbackStarted by remember { mutableStateOf(false) }
+    // Progress-aware failover state. A cold torrent gets a long startup budget
+    // and is only abandoned early when bytes stop moving.
+    val failoverPolicy = remember { FailoverPolicy() }
+    var sourceStartedAtMs by remember { mutableLongStateOf(0L) }
+    var sourceElapsedMs by remember { mutableLongStateOf(0L) }
+    var lastProgressAtMs by remember { mutableLongStateOf(0L) }
+    var lastBufferedPosMs by remember { mutableLongStateOf(-1L) }
+    var lastBufferedDurationMs by remember { mutableLongStateOf(-1L) }
+    var progressSeen by remember { mutableStateOf(false) }
+    var autoSwitchCount by remember { mutableIntStateOf(0) }
+    var lastSwitchAtMs by remember { mutableLongStateOf(0L) }
+    var retriedSourceIndex by remember { mutableIntStateOf(-1) }
+    var lastPlaybackErrorDetail by remember { mutableStateOf("") }
+    var pendingAdvanceJob by remember { mutableStateOf<Job?>(null) }
+    val screenScope = rememberCoroutineScope()
     var activeSheet by remember { mutableStateOf<PlayerSheet?>(null) }
     var isLandscape by remember { mutableStateOf(false) }
     var resizeMode by remember { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
@@ -237,8 +260,60 @@ fun PlayerScreen(
             .build()
     }
 
-    // Prepare media item whenever playback URL, bundle, headers, or reload counter changes
-    LaunchedEffect(state.activePlaybackUrl, state.bundle, state.activeHeaders, state.streamReloadCounter, state.isLoading) {
+    // Failover helpers shared by the watchdog and the error listener.
+    fun showStartupExhausted() {
+        isBuffering = false
+        val detail = lastPlaybackErrorDetail
+        val singleSource = state.playableSources.size <= 1
+        playerError = when {
+            singleSource && detail.isNotBlank() ->
+                "This source could not start (last error: $detail). Tap Retry to refresh or pick another source."
+            singleSource ->
+                "This source took too long to start. Tap Retry to refresh or pick another source."
+            detail.isNotBlank() ->
+                "Every source was slow or failed to start (last error: $detail). Tap Retry or choose another source."
+            else ->
+                "Every source was slow or failed to start. Tap Retry or choose another source."
+        }
+    }
+
+    fun scheduleSourceAdvance(resumePositionMs: Long, reason: String) {
+        val sourceIndexAtSchedule = state.activeSourceIndex
+        if (!failoverPolicy.canAutoSwitch(autoSwitchCount)) {
+            showStartupExhausted()
+            return
+        }
+        val waitMs = failoverPolicy.cooldownRemainingMs(
+            nowMs = SystemClock.elapsedRealtime(),
+            lastSwitchAtMs = lastSwitchAtMs
+        )
+        pendingAdvanceJob?.cancel()
+        pendingAdvanceJob = screenScope.launch {
+            if (waitMs > 0L) delay(waitMs)
+            // A manual pick or an earlier advance superseded this one. Read the
+            // live state: the compose snapshot captured here would be stale.
+            if (viewModel.uiState.value.activeSourceIndex != sourceIndexAtSchedule) return@launch
+            val advanced = viewModel.tryNextSource(
+                currentPositionMs = resumePositionMs,
+                reason = reason
+            )
+            if (advanced) {
+                autoSwitchCount += 1
+                lastSwitchAtMs = SystemClock.elapsedRealtime()
+                retriedSourceIndex = -1
+                playerError = null
+                isExpiredUrlError = false
+                isBuffering = true
+            } else {
+                showStartupExhausted()
+            }
+        }
+    }
+
+    // Prepare the media item when the URL, headers, or retry counter changes.
+    // Bundle/isLoading changes no longer restart a source that is already
+    // preparing or playing.
+    LaunchedEffect(state.activePlaybackUrl, state.activeHeaders, state.streamReloadCounter) {
         val url = state.activePlaybackUrl
         if (url.isBlank()) {
             if (!state.isLoading) {
@@ -246,10 +321,18 @@ fun PlayerScreen(
             }
             return@LaunchedEffect
         }
+        pendingAdvanceJob?.cancel()
         playerError = null
         isExpiredUrlError = false
         isBuffering = true
         playbackStarted = false
+        val nowMs = SystemClock.elapsedRealtime()
+        sourceStartedAtMs = nowMs
+        sourceElapsedMs = 0L
+        lastProgressAtMs = nowMs
+        lastBufferedPosMs = -1L
+        lastBufferedDurationMs = -1L
+        progressSeen = false
 
         val subtitleConfigs = state.bundle?.subtitles.orEmpty().map { track ->
             MediaItem.SubtitleConfiguration.Builder(Uri.parse(track.url))
@@ -280,21 +363,59 @@ fun PlayerScreen(
         exoPlayer.playWhenReady = true
     }
 
-    // First-frame watchdog: a dead magnet can buffer forever without ever
-    // raising a player error. After 15s without STATE_READY, advance to the
-    // next ranked source automatically instead of leaving the user staring at
-    // a spinner.
+    // A new episode/session starts with a fresh automatic-failover budget.
+    LaunchedEffect(state.canonicalMediaId, state.seasonNumber, state.episodeNumber) {
+        autoSwitchCount = 0
+        lastSwitchAtMs = 0L
+        retriedSourceIndex = -1
+    }
+
+    // Moving to a different source lets that source have one retry of its own.
+    LaunchedEffect(state.activeSourceIndex) {
+        retriedSourceIndex = -1
+    }
+
+    // Startup watchdog: a dead magnet can buffer forever without raising an
+    // error. Wait for real progress instead of a fixed 15s timer: a cold
+    // torrent keeps its full budget, while a stream that stops moving advances
+    // to the next ranked source.
     LaunchedEffect(state.activePlaybackUrl, state.streamReloadCounter) {
         if (state.activePlaybackUrl.isBlank()) return@LaunchedEffect
-        delay(15_000L)
-        if (!playbackStarted && playerError == null && state.error == null) {
-            val advanced = viewModel.tryNextSource(
-                currentPositionMs = currentPosMs,
-                reason = "previous source did not start"
-            )
-            if (!advanced) {
-                isBuffering = false
-                playerError = "This source took too long to start. Tap Retry to refresh or pick another source."
+        while (true) {
+            delay(500L)
+            if (playbackStarted || playerError != null || state.error != null) return@LaunchedEffect
+            val nowMs = SystemClock.elapsedRealtime()
+            val startedAt = if (sourceStartedAtMs > 0L) sourceStartedAtMs else nowMs
+            val elapsed = nowMs - startedAt
+            sourceElapsedMs = elapsed
+
+            val bufferedPos = exoPlayer.bufferedPosition
+            val bufferedDuration = exoPlayer.totalBufferedDuration
+            if (bufferedPos > lastBufferedPosMs || bufferedDuration > lastBufferedDurationMs) {
+                if (bufferedPos > 0L || bufferedDuration > 0L) {
+                    progressSeen = true
+                    lastProgressAtMs = nowMs
+                }
+                lastBufferedPosMs = bufferedPos
+                lastBufferedDurationMs = bufferedDuration
+            }
+
+            when (failoverPolicy.decideStartup(
+                sourceIndex = state.activeSourceIndex,
+                elapsedMs = elapsed,
+                msSinceProgressMs = nowMs - lastProgressAtMs,
+                progressSeen = progressSeen,
+                autoSwitches = autoSwitchCount
+            )) {
+                StartupDecision.ADVANCE -> {
+                    scheduleSourceAdvance(0L, "previous source did not start")
+                    return@LaunchedEffect
+                }
+                StartupDecision.EXHAUSTED -> {
+                    showStartupExhausted()
+                    return@LaunchedEffect
+                }
+                StartupDecision.CONTINUE -> Unit
             }
         }
     }
@@ -393,6 +514,9 @@ fun PlayerScreen(
                 isBuffering = playbackState == Player.STATE_BUFFERING
                 if (playbackState == Player.STATE_READY) {
                     playbackStarted = true
+                    // A source that actually settled starts a fresh failover
+                    // budget for any later interruption.
+                    autoSwitchCount = 0
                     durationMs = exoPlayer.duration.coerceAtLeast(0L)
                 } else if (playbackState == Player.STATE_ENDED && exoPlayer.duration > 0L) {
                     viewModel.saveProgressCheckpoint(exoPlayer.duration, exoPlayer.duration, force = true)
@@ -407,34 +531,52 @@ fun PlayerScreen(
 
             override fun onPlayerError(error: PlaybackException) {
                 isBuffering = false
-                // IO/HTTP/decoder failures are usually source-specific. Try the
-                // next ranked source before showing the error card.
-                val advanced = viewModel.tryNextSource(
-                    currentPositionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
-                    reason = "previous source failed"
-                )
-                if (advanced) {
+                lastPlaybackErrorDetail = error.localizedMessage ?: error.errorCodeName
+                val httpStatus = playbackHttpStatus(error)
+                val kind = failoverPolicy.classify(error.errorCode, httpStatus)
+
+                // Decoder failures belong to the device, not the release: every
+                // source would fail the same way, so keep the card and hint.
+                if (kind == PlaybackFailureKind.DECODER) {
+                    playerError = when (error.errorCode) {
+                        PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+                        PlaybackException.ERROR_CODE_DECODING_FAILED ->
+                            "Device decoder could not play this codec. Try Compat mode for H.264 playback."
+                        else -> "This device cannot decode this stream. Try Compat mode."
+                    }
+                    isExpiredUrlError = false
+                    return
+                }
+
+                val sourceIndex = state.activeSourceIndex
+                // Only resume mid-stream if this source actually played.
+                val resumeMs = if (playbackStarted) {
+                    exoPlayer.currentPosition.coerceAtLeast(0L)
+                } else {
+                    0L
+                }
+
+                // One same-source retry absorbs a cold bridge session or a
+                // transient tunnel 5xx before another swarm is tried.
+                if (failoverPolicy.shouldRetrySameSource(kind, retriedSourceIndex == sourceIndex)) {
+                    retriedSourceIndex = sourceIndex
                     playerError = null
                     isExpiredUrlError = false
                     isBuffering = true
+                    viewModel.retryActiveSource(resumeMs, error.errorCodeName)
                     return
                 }
-                val httpCodeError = error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
-                    error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED
-                isExpiredUrlError = httpCodeError
-                playerError = when (error.errorCode) {
-                    PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ->
-                        "Stream link expired or blocked by CDN (HTTP error). Tap Refresh Stream or try Proxy mode."
-                    PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
-                    PlaybackException.ERROR_CODE_DECODING_FAILED ->
-                        "Device decoder could not play this codec. Try Compat mode for H.264 playback."
-                    PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
-                    PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED ->
-                        "Unsupported stream container/manifest format (${error.errorCodeName})."
-                    else ->
-                        error.localizedMessage
-                            ?: "Playback error (${error.errorCodeName}). Try Refresh Stream, Proxy, or Compat mode."
-                }
+
+                isExpiredUrlError = kind == PlaybackFailureKind.TRANSIENT ||
+                    error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS
+                scheduleSourceAdvance(
+                    resumePositionMs = resumeMs,
+                    reason = if (playbackStarted) {
+                        "previous source failed"
+                    } else {
+                        "previous source failed to start"
+                    }
+                )
             }
         }
         exoPlayer.addListener(listener)
@@ -534,6 +676,39 @@ fun PlayerScreen(
                         style = MaterialTheme.typography.labelMedium,
                         color = Color.White.copy(alpha = 0.85f)
                     )
+                } else if (!playbackStarted) {
+                    val sourceCount = state.playableSources.size
+                    val sourceNumber = (state.activeSourceIndex + 1)
+                        .coerceAtMost(sourceCount.coerceAtLeast(1))
+                    val elapsedSeconds = (sourceElapsedMs / 1000L).coerceAtLeast(0L)
+                    Text(
+                        text = if (sourceCount > 1) {
+                            "Starting source $sourceNumber of $sourceCount  ·  ${elapsedSeconds}s"
+                        } else {
+                            "Starting source  ·  ${elapsedSeconds}s"
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color.White.copy(alpha = 0.85f),
+                        modifier = Modifier.testTag("player_source_loading")
+                    )
+                    if (sourceCount > 1) {
+                        TextButton(
+                            onClick = {
+                                pendingAdvanceJob?.cancel()
+                                retriedSourceIndex = -1
+                                playerError = null
+                                isExpiredUrlError = false
+                                val advanced = viewModel.tryNextSource(0L, "manual switch")
+                                if (advanced) {
+                                    isBuffering = true
+                                } else {
+                                    showStartupExhausted()
+                                }
+                            }
+                        ) {
+                            Text("Switch now", color = Color.White)
+                        }
+                    }
                 }
             }
         }
@@ -599,12 +774,17 @@ fun PlayerScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
                             onClick = {
+                                pendingAdvanceJob?.cancel()
                                 playerError = null
                                 isExpiredUrlError = false
+                                autoSwitchCount = 0
+                                lastSwitchAtMs = 0L
+                                retriedSourceIndex = -1
+                                val resumeMs = if (playbackStarted) currentPosMs else 0L
                                 // Retry advances to the next source first; only
                                 // reload the same episode when none remain.
-                                val advanced = viewModel.tryNextSource(currentPosMs, "retry")
-                                if (!advanced) viewModel.refreshExpiredStream(currentPosMs)
+                                val advanced = viewModel.tryNextSource(resumeMs, "retry")
+                                if (!advanced) viewModel.refreshExpiredStream(resumeMs)
                             },
                             modifier = Modifier
                                 .height(48.dp)
@@ -1474,4 +1654,20 @@ private fun formatDuration(ms: Long): String {
     } else {
         String.format(Locale.US, "%02d:%02d", minutes, seconds)
     }
+}
+
+/**
+ * ExoPlayer wraps HTTP failures in [HttpDataSource.InvalidResponseCodeException]
+ * at varying depths. Pull the status out so the failover policy can treat a
+ * missing file (4xx) differently from a tunnel hiccup (5xx).
+ */
+private fun playbackHttpStatus(error: PlaybackException): Int? {
+    var cause: Throwable? = error.cause
+    var depth = 0
+    while (cause != null && depth < 6) {
+        if (cause is HttpDataSource.InvalidResponseCodeException) return cause.responseCode
+        cause = cause.cause
+        depth += 1
+    }
+    return null
 }

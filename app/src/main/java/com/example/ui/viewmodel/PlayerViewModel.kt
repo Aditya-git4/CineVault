@@ -360,11 +360,29 @@ class PlayerViewModel(
                 val bundle = outcome.bundle
                 val playable = bundle?.playableSources.orEmpty()
                 if (outcome.state == PlaybackAvailabilityState.AVAILABLE && bundle != null && playable.isNotEmpty()) {
-                    val preferredIdx = pickPreferredSourceIndex(playable, cfg.preferredQuality, effectiveAudioPref)
+                    // A cached bundle may already be preparing a source. If the
+                    // fresh resolve still contains that same stream, keep it
+                    // instead of restarting playback on a different release.
+                    val existingState = _uiState.value
+                    val existingStreamId = existingState.activeSource?.streamId.orEmpty()
+                    val preservedIndex = if (
+                        existingState.activePlaybackUrl.isNotBlank() && existingStreamId.isNotBlank()
+                    ) {
+                        playable.indexOfFirst { it.streamId == existingStreamId }.takeIf { it >= 0 }
+                    } else {
+                        null
+                    }
+                    val preferredIdx = preservedIndex
+                        ?: pickPreferredSourceIndex(playable, cfg.preferredQuality, effectiveAudioPref)
                     val selectedSource = playable[preferredIdx]
                     val playbackUrl = playbackRepository.applyRoutingMode(selectedSource, cfg, cfg.routingMode)
                     val defaultSub = pickDefaultSubtitle(bundle.subtitles, cfg.preferredSubtitleLang)
                     val providerLabel = selectedSource.providerName.ifBlank { bundle.providerName.ifBlank { bundle.resolvedVia } }
+                    // Same release as the one that is already preparing/playing:
+                    // keep its URL so the fresh resolve cannot restart playback
+                    // mid-startup. A genuinely stale URL still recovers through
+                    // the normal retry/refresh path.
+                    val keepCurrentPlayback = preservedIndex != null
 
                     _uiState.value = _uiState.value.copy(
                         isLoading = false,
@@ -374,9 +392,23 @@ class PlayerViewModel(
                         movieboxSubjectId = bundle.movieboxSubjectId.ifBlank { resolvedMbId },
                         bundle = bundle,
                         activeSourceIndex = preferredIdx,
-                        activePlaybackUrl = playbackUrl,
-                        activeMimeType = if (cfg.routingMode == StreamRoutingMode.DIRECT) selectedSource.format.mimeType else null,
-                        activeHeaders = buildHeaders(selectedSource, cfg),
+                        activePlaybackUrl = if (keepCurrentPlayback) {
+                            existingState.activePlaybackUrl
+                        } else {
+                            playbackUrl
+                        },
+                        activeMimeType = if (keepCurrentPlayback) {
+                            existingState.activeMimeType
+                        } else if (cfg.routingMode == StreamRoutingMode.DIRECT) {
+                            selectedSource.format.mimeType
+                        } else {
+                            null
+                        },
+                        activeHeaders = if (keepCurrentPlayback) {
+                            existingState.activeHeaders
+                        } else {
+                            buildHeaders(selectedSource, cfg)
+                        },
                         selectedSubtitleId = defaultSub?.id,
                         activeLanguageSubjectId = animeLanguageSubjectId ?: bundle.activeLanguageId,
                         activeProviderLabel = providerLabel,
@@ -471,6 +503,30 @@ class PlayerViewModel(
             errorDetailHint = "",
             streamReloadCounter = state.streamReloadCounter + 1,
             playbackNotice = reason?.let { "Switched source: $it" } ?: "Switched to another source"
+        )
+        return true
+    }
+
+    /**
+     * Re-prepare the active source without consuming another one.
+     *
+     * A cold bridge session or a transient tunnel 5xx often succeeds on the
+     * second attempt; retrying the same release gives it that chance before the
+     * player moves on to a different swarm.
+     */
+    fun retryActiveSource(currentPositionMs: Long, reason: String? = null): Boolean {
+        val state = _uiState.value
+        val source = state.activeSource ?: return false
+        val playbackUrl = playbackRepository.applyRoutingMode(source, cachedConfig, state.routingMode)
+        _uiState.value = state.copy(
+            activePlaybackUrl = playbackUrl,
+            activeMimeType = if (state.routingMode == StreamRoutingMode.DIRECT) source.format.mimeType else null,
+            activeHeaders = buildHeaders(source, cachedConfig),
+            resumePositionMs = currentPositionMs.coerceAtLeast(0L),
+            error = null,
+            errorDetailHint = "",
+            streamReloadCounter = state.streamReloadCounter + 1,
+            playbackNotice = reason?.let { "Retrying source: $it" } ?: "Retrying current source"
         )
         return true
     }
