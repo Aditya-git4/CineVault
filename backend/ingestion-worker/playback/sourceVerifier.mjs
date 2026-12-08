@@ -26,6 +26,21 @@ function isTorrentSource(source) {
   return /\/api\/torrent\/(?:stream|probe)\b/i.test(String(source?.uri || ''));
 }
 
+/**
+ * Coarse throughput buckets. A probe that only reports "bytes arrived" would
+ * rank a 30 KB/s swarm beside a 2 MB/s one; that is how a movie starts fine and
+ * then starves an hour later. Buckets keep the provider's audio/quality order
+ * inside each tier while pushing clearly sub-bitrate swarms down.
+ */
+function speedBucket(source) {
+  const bps = Number(source?.probeSpeedBps || 0);
+  if (!(bps > 0)) return 1; // unknown (old bridge) — neutral
+  if (bps >= 1_000_000) return 0;
+  if (bps >= 400_000) return 1;
+  if (bps >= 150_000) return 2;
+  return 3;
+}
+
 function cacheKeyFor(source, season, episode) {
   return [
     String(source?.streamId || ''),
@@ -148,6 +163,9 @@ export class SourceVerifier {
         alive: payload?.alive === true,
         reason: String(payload?.reason || ''),
         peers: Number(payload?.peers || 0),
+        // Bytes/second measured over a short sample. Older bridges omit this;
+        // treat that as unknown rather than "slow".
+        speedBps: Number(payload?.speedBps || 0),
         latencyMs: Number(payload?.latencyMs || (Date.now() - startedAt))
       };
       this.remember(key, result);
@@ -206,7 +224,11 @@ export class SourceVerifier {
     for (const source of sources) {
       const result = results.get(source);
       if (result?.ok) {
-        verified.push({ ...source, verified: true });
+        verified.push({
+          ...source,
+          verified: true,
+          probeSpeedBps: Math.max(0, Number(result.speedBps || 0))
+        });
       } else if (result?.alive) {
         alive.push({ ...source, verified: null, alive: true });
       } else if (result) {
@@ -215,6 +237,11 @@ export class SourceVerifier {
         unknown.push({ ...source, verified: null });
       }
     }
+
+    // A verified source that only trickles is not equal to one that can feed
+    // the whole movie. Array#sort is stable, so audio/quality order survives
+    // inside each throughput tier.
+    verified.sort((a, b) => speedBucket(a) - speedBucket(b));
 
     // Never turn a bridge outage into "no sources": if nothing verified, keep
     // the provider's original list and let the app's watchdog advance.

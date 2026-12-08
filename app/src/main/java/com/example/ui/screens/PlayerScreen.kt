@@ -124,6 +124,7 @@ import com.example.data.playback.EpisodeNavItem
 import com.example.data.playback.FailoverPolicy
 import com.example.data.playback.PlaybackAvailabilityState
 import com.example.data.playback.PlaybackFailureKind
+import com.example.data.playback.PostStartDecision
 import com.example.data.playback.StartupDecision
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.viewmodel.PlayerViewModel
@@ -200,6 +201,12 @@ fun PlayerScreen(
     var lastBufferedPosMs by remember { mutableLongStateOf(-1L) }
     var lastBufferedDurationMs by remember { mutableLongStateOf(-1L) }
     var progressSeen by remember { mutableStateOf(false) }
+    // Post-start stall tracking. The startup watchdog stops at the first frame,
+    // so this is what catches a torrent/bridge that dies an hour into a film.
+    var lastPlaybackPosMs by remember { mutableLongStateOf(-1L) }
+    var lastPlaybackBufferedMs by remember { mutableLongStateOf(-1L) }
+    var postStartStallAtMs by remember { mutableLongStateOf(0L) }
+    var postStartRetriedSourceIndex by remember { mutableIntStateOf(-1) }
     var autoSwitchCount by remember { mutableIntStateOf(0) }
     var lastSwitchAtMs by remember { mutableLongStateOf(0L) }
     var retriedSourceIndex by remember { mutableIntStateOf(-1) }
@@ -277,10 +284,26 @@ fun PlayerScreen(
         }
     }
 
-    fun scheduleSourceAdvance(resumePositionMs: Long, reason: String) {
+    fun showPlaybackExhausted() {
+        isBuffering = false
+        val detail = lastPlaybackErrorDetail
+        val singleSource = state.playableSources.size <= 1
+        playerError = when {
+            singleSource && detail.isNotBlank() ->
+                "Playback stopped (last error: $detail). Tap Retry to refresh or pick another source."
+            singleSource ->
+                "Playback stopped. Tap Retry to refresh or pick another source."
+            detail.isNotBlank() ->
+                "Every source stopped playing (last error: $detail). Tap Retry or choose another source."
+            else ->
+                "Every source stopped playing. Tap Retry or choose another source."
+        }
+    }
+
+    fun scheduleSourceAdvance(resumePositionMs: Long, reason: String, afterStart: Boolean = false) {
         val sourceIndexAtSchedule = state.activeSourceIndex
         if (!failoverPolicy.canAutoSwitch(autoSwitchCount)) {
-            showStartupExhausted()
+            if (afterStart) showPlaybackExhausted() else showStartupExhausted()
             return
         }
         val waitMs = failoverPolicy.cooldownRemainingMs(
@@ -305,7 +328,7 @@ fun PlayerScreen(
                 isExpiredUrlError = false
                 isBuffering = true
             } else {
-                showStartupExhausted()
+                if (afterStart) showPlaybackExhausted() else showStartupExhausted()
             }
         }
     }
@@ -333,6 +356,9 @@ fun PlayerScreen(
         lastBufferedPosMs = -1L
         lastBufferedDurationMs = -1L
         progressSeen = false
+        lastPlaybackPosMs = -1L
+        lastPlaybackBufferedMs = -1L
+        postStartStallAtMs = 0L
 
         val subtitleConfigs = state.bundle?.subtitles.orEmpty().map { track ->
             MediaItem.SubtitleConfiguration.Builder(Uri.parse(track.url))
@@ -373,6 +399,7 @@ fun PlayerScreen(
     // Moving to a different source lets that source have one retry of its own.
     LaunchedEffect(state.activeSourceIndex) {
         retriedSourceIndex = -1
+        postStartRetriedSourceIndex = -1
     }
 
     // Startup watchdog: a dead magnet can buffer forever without raising an
@@ -416,6 +443,72 @@ fun PlayerScreen(
                     return@LaunchedEffect
                 }
                 StartupDecision.CONTINUE -> Unit
+            }
+        }
+    }
+
+    // Post-start stall watchdog. The startup watchdog above exits at the first
+    // frame, so a bridge that dies (or a swarm that starves) later used to leave
+    // an endless spinner: bytes trickle just often enough that OkHttp's read
+    // timeout never fires and onPlayerError is never called. Watch the position
+    // and buffer instead, retry once, then advance from the same position.
+    LaunchedEffect(state.activePlaybackUrl, state.streamReloadCounter) {
+        if (state.activePlaybackUrl.isBlank()) return@LaunchedEffect
+        while (true) {
+            delay(500L)
+            if (!playbackStarted || playerError != null || state.error != null) {
+                postStartStallAtMs = 0L
+                continue
+            }
+
+            val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+            val buffered = exoPlayer.bufferedPosition.coerceAtLeast(0L)
+            if (lastPlaybackPosMs < 0L) {
+                lastPlaybackPosMs = pos
+                lastPlaybackBufferedMs = buffered
+                postStartStallAtMs = 0L
+                continue
+            }
+
+            val moved = pos > lastPlaybackPosMs + 1_000L ||
+                buffered > lastPlaybackBufferedMs + 1_000L
+            if (moved) {
+                lastPlaybackPosMs = pos
+                lastPlaybackBufferedMs = buffered
+                postStartStallAtMs = 0L
+                continue
+            }
+
+            // A deliberate pause is not a stall; only a buffering player is.
+            if (!isBuffering || exoPlayer.playbackState != Player.STATE_BUFFERING) {
+                postStartStallAtMs = 0L
+                continue
+            }
+
+            val nowMs = SystemClock.elapsedRealtime()
+            if (postStartStallAtMs == 0L) postStartStallAtMs = nowMs
+            when (failoverPolicy.decidePostStartStall(
+                msSinceProgressMs = nowMs - postStartStallAtMs,
+                alreadyRetried = postStartRetriedSourceIndex == state.activeSourceIndex
+            )) {
+                PostStartDecision.RETRY -> {
+                    postStartRetriedSourceIndex = state.activeSourceIndex
+                    postStartStallAtMs = nowMs
+                    lastPlaybackPosMs = pos
+                    lastPlaybackBufferedMs = buffered
+                    playerError = null
+                    isExpiredUrlError = false
+                    isBuffering = true
+                    lastPlaybackErrorDetail = "playback stalled"
+                    viewModel.retryActiveSource(pos, "playback stalled")
+                }
+                PostStartDecision.ADVANCE -> {
+                    postStartStallAtMs = nowMs
+                    lastPlaybackErrorDetail = "playback stalled"
+                    scheduleSourceAdvance(pos, "playback stalled", afterStart = true)
+                    return@LaunchedEffect
+                }
+                PostStartDecision.CONTINUE -> Unit
             }
         }
     }
@@ -504,7 +597,13 @@ fun PlayerScreen(
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
-                if (playing) playbackStarted = true
+                if (playing) {
+                    playbackStarted = true
+                    // A source that resumes gets a fresh post-start stall clock.
+                    postStartStallAtMs = 0L
+                    lastPlaybackPosMs = -1L
+                    lastPlaybackBufferedMs = -1L
+                }
                 if (!playing && exoPlayer.duration > 0L) {
                     viewModel.saveProgressCheckpoint(exoPlayer.currentPosition, exoPlayer.duration, force = true)
                 }
@@ -517,10 +616,25 @@ fun PlayerScreen(
                     // A source that actually settled starts a fresh failover
                     // budget for any later interruption.
                     autoSwitchCount = 0
+                    postStartStallAtMs = 0L
+                    lastPlaybackPosMs = -1L
+                    lastPlaybackBufferedMs = -1L
                     durationMs = exoPlayer.duration.coerceAtLeast(0L)
                 } else if (playbackState == Player.STATE_ENDED && exoPlayer.duration > 0L) {
                     viewModel.saveProgressCheckpoint(exoPlayer.duration, exoPlayer.duration, force = true)
                 }
+            }
+
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo,
+                newPosition: Player.PositionInfo,
+                reason: Int
+            ) {
+                // A user seek (or an automatic transition) is not a stall, even
+                // when it lands on an unbuffered part of the movie.
+                postStartStallAtMs = 0L
+                lastPlaybackPosMs = -1L
+                lastPlaybackBufferedMs = -1L
             }
 
             override fun onTracksChanged(tracks: Tracks) {
@@ -575,7 +689,8 @@ fun PlayerScreen(
                         "previous source failed"
                     } else {
                         "previous source failed to start"
-                    }
+                    },
+                    afterStart = playbackStarted
                 )
             }
         }
@@ -709,6 +824,15 @@ fun PlayerScreen(
                             Text("Switch now", color = Color.White)
                         }
                     }
+                } else {
+                    // Post-start rebuffer: the watchdog is timing this window
+                    // and will retry or switch before it becomes endless.
+                    Text(
+                        text = "Buffering…",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color.White.copy(alpha = 0.85f),
+                        modifier = Modifier.testTag("player_buffering")
+                    )
                 }
             }
         }

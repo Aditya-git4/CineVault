@@ -33,8 +33,17 @@ match, it returns 404 instead of silently playing the wrong episode.
 | `TORRENT_BRIDGE_INTERNAL_TOKEN` | *(required)* | Shared secret, >= 16 chars |
 | `TORRENT_BRIDGE_PORT` | `8098` | Listen port |
 | `TORRENT_IDLE_TTL_SECONDS` | `600` | Destroy idle torrents after this |
-| `TORRENT_MAX_ACTIVE` | `2` | Max concurrent torrents (LRU eviction; each keeps its full file on tmpfs) |
+| `TORRENT_MAX_ACTIVE` | `6` | Max concurrent torrents (LRU eviction) |
+| `TORRENT_MAX_READERS_PER_TORRENT` | `4` | Concurrent HTTP readers per torrent |
+| `TORRENT_STREAM_IDLE_TIMEOUT_MS` | `25000` | Abort a stream that stops delivering bytes |
+| `TORRENT_CACHE_MAX_BYTES` | `6442450944` | Evict idle sessions above this disk usage (`0` disables) |
+| `TORRENT_CACHE_SWEEP_INTERVAL_MS` | `60000` | How often the disk cache is checked |
 | `TORRENT_METADATA_TIMEOUT_MS` | `60000` | Wait for magnet metadata |
+
+The piece store (`/data`) **must be a disk-backed volume**. A tmpfs there is
+charged to the container's memory cgroup: a 2 GB movie would OOM-kill the
+bridge partway through playback. The compose stack mounts
+`torrent_bridge_data:/data` for this reason.
 
 ## Deployment
 

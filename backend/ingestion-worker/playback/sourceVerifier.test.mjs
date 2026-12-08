@@ -169,6 +169,30 @@ test('verify ranks metadata-alive sources above dead ones', async () => {
   assert.equal(result[0].alive, true);
 });
 
+test('verify ranks a fast swarm above a trickling one', async () => {
+  const fetchImpl = async (url) => {
+    if (String(url).includes(HASH_A)) {
+      return jsonResponse({ ok: true, peers: 2, speedBps: 80_000, latencyMs: 900 });
+    }
+    return jsonResponse({ ok: true, peers: 9, speedBps: 2_000_000, latencyMs: 500 });
+  };
+  const verifier = new SourceVerifier({
+    bridgeBaseUrl: 'http://bridge.local',
+    bridgeToken: TOKEN,
+    fetchImpl,
+    minVerified: 2,
+    concurrency: 2
+  });
+
+  const slow = bridgeSource(HASH_A);
+  const fast = bridgeSource(HASH_B);
+  const result = await verifier.verify([slow, fast], { season: 1, episode: 1 });
+
+  assert.equal(result[0].uri, fast.uri);
+  assert.equal(result[0].probeSpeedBps, 2_000_000);
+  assert.equal(result[1].probeSpeedBps, 80_000);
+});
+
 test('verify is a no-op when the bridge token is missing', async () => {
   const verifier = new SourceVerifier({
     bridgeBaseUrl: 'http://bridge.local',

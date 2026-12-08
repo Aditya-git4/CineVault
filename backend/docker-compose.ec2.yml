@@ -318,30 +318,33 @@ services:
       - TORRENT_PROBE_NO_PEERS_TIMEOUT_MS=${TORRENT_PROBE_NO_PEERS_TIMEOUT_MS:-8000}
       - TORRENT_PROBE_READ_TIMEOUT_MS=${TORRENT_PROBE_READ_TIMEOUT_MS:-6000}
       - TORRENT_PROBE_READ_BYTES=${TORRENT_PROBE_READ_BYTES:-524288}
+      # Sample long enough to measure throughput, so the verifier can rank a
+      # fast swarm above one that only trickles a single piece.
+      - TORRENT_PROBE_READ_DURATION_MS=${TORRENT_PROBE_READ_DURATION_MS:-1500}
       # Reuse a recent "this file delivered bytes" verdict instead of
       # re-discovering peers on an idle warm session.
       - TORRENT_PROBE_CACHE_TTL_MS=${TORRENT_PROBE_CACHE_TTL_MS:-300000}
-      - TORRENT_MAX_ACTIVE=${TORRENT_MAX_ACTIVE:-8}
-      # Keep any library temp files on the tmpfs, never the container layer.
+      - TORRENT_MAX_ACTIVE=${TORRENT_MAX_ACTIVE:-6}
+      # Bound reader slots per torrent and abort streams that stop flowing.
+      # This stops player retries from opening dozens of streams against the
+      # same weak swarm and pinning its pieces forever.
+      - TORRENT_MAX_READERS_PER_TORRENT=${TORRENT_MAX_READERS_PER_TORRENT:-4}
+      - TORRENT_STREAM_IDLE_TIMEOUT_MS=${TORRENT_STREAM_IDLE_TIMEOUT_MS:-25000}
+      # Pieces live on a disk-backed volume, capped by a sweeper. Only the Node
+      # heap needs the container memory limit, so a 2 GB movie can never OOM it.
+      - TORRENT_CACHE_MAX_BYTES=${TORRENT_CACHE_MAX_BYTES:-6442450944}
+      - TORRENT_CACHE_SWEEP_INTERVAL_MS=${TORRENT_CACHE_SWEEP_INTERVAL_MS:-60000}
+      - NODE_OPTIONS=--max-old-space-size=768
       - TMPDIR=/data
     volumes:
-      - type: tmpfs
-        target: /data
-        tmpfs:
-          # A 1080p episode is ~1.5 GB and WebTorrent keeps every piece it has
-          # downloaded, so the tmpfs must fit at least one full file. Two
-          # concurrent torrents (~3 GB) fit comfortably in an 8 GB host.
-          size: 4g
-          # Compose serialises `mode` as a decimal integer, so 1023 here is
-          # octal 1777 (drwxrwxrwt). `mode: 1777` would become octal 3361.
-          mode: 1023
+      - torrent_bridge_data:/data
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8098/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 30s
       timeout: 10s
       start_period: 20s
       retries: 3
-    mem_limit: 1024m
+    mem_limit: 1280m
     logging: *default-logging
 
   # Optional MovieBox FastAPI upstream (`https://github.com/solo12345689/moviebox-internal-api`).
@@ -380,3 +383,7 @@ volumes:
   caddy_data:
   caddy_config:
   cinevault_logs:
+  # Disk-backed torrent piece store. Deliberately NOT a tmpfs: tmpfs pages are
+  # charged to the container's memory cgroup and OOM-killed the bridge once a
+  # movie's pieces crossed the memory limit.
+  torrent_bridge_data:

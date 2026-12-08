@@ -17,10 +17,15 @@
  * - Never serves non-video files and never accepts non-magnet input.
  * - Torrents are kept for a short idle TTL so consecutive range requests and
  *   adjacent episodes do not re-handshake.
+ * - Pieces live on a disk-backed volume (`/data`), never in memory. A tmpfs
+ *   here used to count against the container's 1 GiB memory limit, so large
+ *   movies OOM-killed the bridge partway through playback.
  */
 
+import fs from 'node:fs';
 import http from 'node:http';
 import crypto from 'node:crypto';
+import path from 'node:path';
 import WebTorrent from 'webtorrent';
 
 // A single malformed or unsupported torrent must never take down the whole
@@ -50,22 +55,39 @@ const PROBE_TIMEOUT_MS = Math.max(3_000, Number(process.env.TORRENT_PROBE_TIMEOU
 const PROBE_NO_PEERS_TIMEOUT_MS = Math.max(2_000, Number(process.env.TORRENT_PROBE_NO_PEERS_TIMEOUT_MS || 8000));
 const PROBE_READ_TIMEOUT_MS = Math.max(2_000, Number(process.env.TORRENT_PROBE_READ_TIMEOUT_MS || 6000));
 const PROBE_READ_BYTES = Math.max(64 * 1024, Number(process.env.TORRENT_PROBE_READ_BYTES || 512 * 1024));
+// Read long enough to measure throughput instead of just "a first chunk
+// arrived". Torrentio ranks by speed, so a 20 KB/s swarm must not look as good
+// as a 2 MB/s one merely because both returned one piece.
+const PROBE_READ_DURATION_MS = Math.max(250, Number(process.env.TORRENT_PROBE_READ_DURATION_MS || 1500));
 // How long a probe verdict stays reusable for the same file. Warm sessions can
 // briefly show zero peers after a probe deselects its pieces; remembering that
 // the file delivered bytes keeps a later resolve from mislabelling it dead.
 const PROBE_CACHE_TTL_MS = Math.max(30_000, Number(process.env.TORRENT_PROBE_CACHE_TTL_MS || 300_000));
-// Each active torrent can keep pieces on the tmpfs, so bound how many exist at
-// once. Eight lets the verifier probe a whole Torrentio result set in parallel;
-// probes stop downloading after their first bytes and dead sessions are evicted.
-const MAX_ACTIVE_TORRENTS = Math.max(1, Number(process.env.TORRENT_MAX_ACTIVE || 8));
-// WebTorrent writes pieces through an fs chunk store; keep them on the tmpfs
-// mount so a runaway download cannot fill the container's writable layer.
+// Each active torrent keeps every piece it downloaded, so bound how many exist
+// at once. Eight lets the verifier probe a whole Torrentio result set in
+// parallel; probes stop downloading after their sample and dead sessions are
+// evicted.
+const MAX_ACTIVE_TORRENTS = Math.max(1, Number(process.env.TORRENT_MAX_ACTIVE || 6));
+// WebTorrent writes pieces through an fs chunk store. This MUST be a real
+// volume, not a tmpfs: tmpfs pages are charged to the container's memory
+// cgroup, so a movie larger than the memory limit kills the bridge mid-stream.
 const DOWNLOAD_DIR = String(process.env.TORRENT_DOWNLOAD_DIR || '/data');
-// A single 4K remux would fill the tmpfs and stall every other stream. Torrentio
+// A single 4K remux would fill the disk and stall every other stream. Torrentio
 // already filters by size, but the bridge enforces its own hard ceiling so a
-// misconfigured caller cannot exhaust the host. The compose tmpfs is 4 GiB, so
-// cap a single file at 3 GiB and leave room for WebTorrent scratch space.
+// misconfigured caller cannot exhaust the host.
 const MAX_FILE_BYTES = Math.max(512 * 1024 * 1024, Number(process.env.TORRENT_MAX_FILE_BYTES || 3221225472));
+// A stuck client (phone sleeps, tunnel stalls) can keep a reader slot forever.
+// Bound concurrent readers per torrent and abort a stream that stops flowing.
+const MAX_READERS_PER_TORRENT = Math.max(1, Number(process.env.TORRENT_MAX_READERS_PER_TORRENT || 4));
+const STREAM_IDLE_TIMEOUT_MS = Math.max(5_000, Number(process.env.TORRENT_STREAM_IDLE_TIMEOUT_MS || 25_000));
+// Pieces are pruned when sessions are evicted, but a long tail of abandoned
+// sessions can still fill the volume. Sweep the store and evict idle sessions
+// once it crosses this watermark (0 disables the sweeper).
+const CACHE_MAX_BYTES = Math.max(0, Number(process.env.TORRENT_CACHE_MAX_BYTES || 6 * 1024 * 1024 * 1024));
+const CACHE_SWEEP_INTERVAL_MS = Math.max(10_000, Number(process.env.TORRENT_CACHE_SWEEP_INTERVAL_MS || 60_000));
+// A SIGKILL/OOM restart leaves piece files behind. No sessions survive the
+// process, so the store is always safe to clear on boot.
+const CLEAN_START = !['0', 'false', 'no'].includes(String(process.env.TORRENT_CLEAN_START || '').toLowerCase());
 
 const VIDEO_EXTENSIONS = ['.mp4', '.mkv', '.webm', '.m4v', '.mov', '.avi'];
 
@@ -77,6 +99,71 @@ const MIME_BY_EXT = {
   '.mov': 'video/quicktime',
   '.avi': 'video/x-msvideo'
 };
+
+function emptyDirectory(dir) {
+  let entries = [];
+  try {
+    entries = fs.readdirSync(dir);
+  } catch {
+    // The directory may not exist yet; `mkdir` below creates it.
+  }
+  // Clear the contents instead of the directory itself: `/data` is often a
+  // mountpoint, and removing it can fail with EBUSY.
+  for (const entry of entries) {
+    try {
+      fs.rmSync(path.join(dir, entry), { recursive: true, force: true });
+    } catch {
+      // Best effort: a file may be locked or already gone.
+    }
+  }
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+  } catch {
+    // The download directory is created below if this fails.
+  }
+}
+
+/**
+ * Bytes actually allocated on disk. WebTorrent pre-creates sparse files, so
+ * `stat.size` over-reports what a partially downloaded movie occupies;
+ * `stat.blocks` is the real allocation on Linux.
+ */
+async function directoryUsageBytes(dir) {
+  let total = 0;
+  const stack = [dir];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    let entries;
+    try {
+      entries = await fs.promises.readdir(current, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const full = path.join(current, entry.name);
+      if (entry.isDirectory()) {
+        stack.push(full);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      try {
+        const stat = await fs.promises.stat(full);
+        total += Number.isFinite(stat.blocks) && stat.blocks > 0
+          ? stat.blocks * 512
+          : Number(stat.size || 0);
+      } catch {
+        // A file can disappear while eviction is running.
+      }
+    }
+  }
+  return total;
+}
+
+const RESOLVED_DOWNLOAD_DIR = path.resolve(DOWNLOAD_DIR);
+// Never wipe a filesystem root, even if someone misconfigures the path.
+if (CLEAN_START && RESOLVED_DOWNLOAD_DIR !== path.parse(RESOLVED_DOWNLOAD_DIR).root) {
+  emptyDirectory(RESOLVED_DOWNLOAD_DIR);
+}
 
 const client = new WebTorrent({ maxConns: 55, path: DOWNLOAD_DIR });
 const sessions = new Map();
@@ -235,10 +322,16 @@ function touch(session) {
  * The previous fire-and-forget destroy could race the next `client.add` and
  * surface as "Cannot add duplicate torrent".
  */
-async function destroySession(hash, session) {
+async function destroySession(hash, session, reason = '') {
   sessions.delete(hash);
   const torrent = session?.torrent;
   if (!torrent) return;
+  if (reason) {
+    console.log(
+      `[torrent-bridge] evict ${String(session?.infoHash || hash).slice(0, 12)} ` +
+      `reason=${reason} readers=${Number(session?.activeReaders || 0)}`
+    );
+  }
   try {
     await new Promise((resolve) => {
       let settled = false;
@@ -273,11 +366,50 @@ function cleanupIdle() {
     if (now - session.lastAccess < IDLE_TTL_MS) continue;
     // Never destroy a torrent that is actively serving a range request.
     if (Number(session.activeReaders) > 0) continue;
-    destroySession(hash, session).catch(() => {});
+    destroySession(hash, session, 'idle').catch(() => {});
   }
 }
 
 setInterval(cleanupIdle, 60_000).unref?.();
+
+// A session that a dead phone/tunnel left behind is normally reaped by the idle
+// TTL. This second line of defence bounds the volume even when several
+// half-read sessions stay "active": drop the coldest idle ones before the disk
+// fills, and never touch a torrent that is still serving a reader.
+let cacheSweepRunning = false;
+async function sweepCache() {
+  if (!CACHE_MAX_BYTES || cacheSweepRunning) return;
+  cacheSweepRunning = true;
+  try {
+    let used = await directoryUsageBytes(DOWNLOAD_DIR);
+    if (used <= CACHE_MAX_BYTES) return;
+    const target = Math.floor(CACHE_MAX_BYTES * 0.8);
+    console.log(
+      `[torrent-bridge] cache ${Math.round(used / 1048576)} MB over ` +
+      `${Math.round(CACHE_MAX_BYTES / 1048576)} MB; evicting idle torrents`
+    );
+    const idle = [...sessions.entries()]
+      .filter(([, session]) => Number(session.activeReaders) === 0)
+      .sort((a, b) => a[1].lastAccess - b[1].lastAccess);
+    for (const [hash, session] of idle) {
+      if (used <= target) break;
+      await destroySession(hash, session, 'cache-pressure');
+      used = await directoryUsageBytes(DOWNLOAD_DIR);
+    }
+    if (used > CACHE_MAX_BYTES) {
+      console.warn(
+        `[torrent-bridge] cache still ${Math.round(used / 1048576)} MB after eviction; ` +
+        'every remaining torrent is being streamed'
+      );
+    }
+  } finally {
+    cacheSweepRunning = false;
+  }
+}
+
+setInterval(() => {
+  sweepCache().catch(() => {});
+}, CACHE_SWEEP_INTERVAL_MS).unref?.();
 
 async function evictForCapacity() {
   while (sessions.size >= MAX_ACTIVE_TORRENTS) {
@@ -295,7 +427,7 @@ async function evictForCapacity() {
       error.code = 'BRIDGE_CAPACITY';
       throw error;
     }
-    await destroySession(oldestHash, oldest);
+    await destroySession(oldestHash, oldest, 'capacity');
   }
 }
 
@@ -388,32 +520,56 @@ async function waitForMetadata(torrent, {
 }
 
 /**
- * Read a few bytes from the selected file to prove the swarm can actually
- * deliver data, not merely announce metadata. This is what distinguishes a
- * "healthy-looking" dead source from a playable one.
+ * Read a short sample from the selected file to prove the swarm can actually
+ * deliver data, not merely announce metadata. Returns the measured throughput
+ * so the verifier can rank a 2 MB/s release above a 30 KB/s one instead of
+ * treating "one piece arrived" as equally playable.
  */
-async function readFirstBytes(file, { timeoutMs = PROBE_READ_TIMEOUT_MS, bytes = PROBE_READ_BYTES } = {}) {
+async function sampleTorrentFile(file, {
+  timeoutMs = PROBE_READ_TIMEOUT_MS,
+  bytes = PROBE_READ_BYTES,
+  durationMs = PROBE_READ_DURATION_MS
+} = {}) {
   const totalSize = Number(file.length) || 0;
-  const end = Math.min(Math.max(0, totalSize - 1), Math.max(0, bytes - 1));
-  await new Promise((resolve, reject) => {
+  if (totalSize <= 0) throw new Error('empty video file');
+  const end = Math.min(totalSize - 1, Math.max(0, bytes - 1));
+  return new Promise((resolve, reject) => {
+    const startedAt = Date.now();
     let settled = false;
     let stream;
     let timer;
+    let bytesRead = 0;
     const finish = (error) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       try { stream?.destroy(); } catch { /* ignore */ }
-      if (error) reject(error);
-      else resolve();
+      const elapsedMs = Math.max(1, Date.now() - startedAt);
+      if (error) {
+        reject(error);
+        return;
+      }
+      resolve({
+        bytesRead,
+        elapsedMs,
+        speedBps: Math.round((bytesRead / elapsedMs) * 1000)
+      });
     };
-    timer = setTimeout(() => finish(new Error('torrent data timed out')), timeoutMs);
+    timer = setTimeout(() => {
+      if (bytesRead > 0) finish();
+      else finish(new Error('torrent data timed out'));
+    }, timeoutMs);
     try {
       stream = file.createReadStream({ start: 0, end });
     } catch (err) {
       return finish(err instanceof Error ? err : new Error(String(err)));
     }
-    stream.once('data', () => finish());
+    stream.on('data', (chunk) => {
+      bytesRead += chunk.length;
+      if (bytesRead >= Math.min(bytes, totalSize) || Date.now() - startedAt >= durationMs) {
+        finish();
+      }
+    });
     stream.once('end', () => finish());
     stream.once('error', (err) => finish(err instanceof Error ? err : new Error(String(err))));
   });
@@ -448,7 +604,7 @@ async function handleStream(req, res, url) {
     // session that another request is actively streaming.
     if (session && Number(session.activeReaders) === 0) {
       const key = sessionKey(magnet);
-      if (sessions.get(key) === session) await destroySession(key, session);
+      if (sessions.get(key) === session) await destroySession(key, session, 'metadata-failed');
     }
     const capacity = err?.code === 'BRIDGE_CAPACITY';
     return sendJson(res, capacity ? 503 : 504, {
@@ -463,7 +619,7 @@ async function handleStream(req, res, url) {
     // request re-handshakes instead of reusing the damaged session.
     if ((!torrent.files || torrent.files.length === 0) && Number(session.activeReaders) === 0) {
       const key = sessionKey(magnet);
-      if (sessions.get(key) === session) await destroySession(key, session);
+      if (sessions.get(key) === session) await destroySession(key, session, 'no-file');
     }
     return sendJson(res, 404, {
       error: episode > 0
@@ -503,37 +659,95 @@ async function handleStream(req, res, url) {
     return res.end();
   }
 
+  // A retry storm (player timeouts, seeks, tunnel reconnects) used to open
+  // dozens of streams against the same weak swarm: every one competed for the
+  // same pieces, so none of them finished. Cap readers per torrent and let the
+  // idle watchdog below free the slots that a dead client left behind.
+  if (Number(session.activeReaders || 0) >= MAX_READERS_PER_TORRENT) {
+    res.writeHead(503, {
+      'Content-Type': 'application/json',
+      'Retry-After': '3'
+    });
+    return res.end(JSON.stringify({ error: 'too many concurrent readers for this torrent; retry shortly' }));
+  }
+
   res.writeHead(range ? 206 : 200, headers);
 
   // Mark this session as in-use so LRU eviction / idle cleanup cannot pull the
   // torrent out from under an active ExoPlayer request.
   session.activeReaders = Number(session.activeReaders || 0) + 1;
   touch(session);
+
+  const sessionLabel = String(session.infoHash || sessionKey(magnet)).slice(0, 12);
+  const streamStartedAt = Date.now();
+  let bytesRead = 0;
   let released = false;
-  const releaseReader = () => {
+  let idleTimer = null;
+  let lastActivityAt = Date.now();
+
+  const releaseReader = (reason = '') => {
     if (released) return;
     released = true;
+    if (idleTimer) clearInterval(idleTimer);
     session.activeReaders = Math.max(0, Number(session.activeReaders || 1) - 1);
     touch(session);
+    const elapsedMs = Date.now() - streamStartedAt;
+    // Keep the log useful without echoing every short probe-like read.
+    if (elapsedMs >= 2_000 || reason === 'error' || reason === 'idle-timeout') {
+      console.log(
+        `[torrent-bridge] stream end ${sessionLabel} range=${start}-${end} ` +
+        `bytes=${bytesRead} elapsedMs=${elapsedMs} reason=${reason || 'closed'}`
+      );
+    }
   };
 
+  console.log(
+    `[torrent-bridge] stream start ${sessionLabel} range=${start}-${end} ` +
+    `readers=${Number(session.activeReaders)} peers=${Number(torrent.numPeers || 0)}`
+  );
+
   const stream = file.createReadStream({ start, end });
+
+  const tickMs = Math.max(1_000, Math.min(5_000, Math.floor(STREAM_IDLE_TIMEOUT_MS / 3)));
+  idleTimer = setInterval(() => {
+    if (released) return;
+    if (Date.now() - lastActivityAt < STREAM_IDLE_TIMEOUT_MS) return;
+    // The client stopped reading (or the swarm stopped delivering) but the
+    // socket is still open. Abort instead of pinning the torrent forever.
+    releaseReader('idle-timeout');
+    try { stream.destroy(new Error('stream idle timeout')); } catch { /* ignore */ }
+    try { res.destroy(); } catch { /* ignore */ }
+  }, tickMs);
+  idleTimer.unref?.();
+
+  stream.on('data', (chunk) => {
+    bytesRead += chunk.length;
+    lastActivityAt = Date.now();
+  });
   stream.on('error', () => {
-    releaseReader();
-    // A write failure (e.g. tmpfs full) leaves the store unusable; evict it so
-    // the next attempt re-adds the torrent instead of serving corrupt data.
+    releaseReader('error');
+    // A store/read failure leaves the session unusable; evict it so the next
+    // attempt re-adds the torrent instead of serving corrupt data.
     const key = sessionKey(magnet);
     if (sessions.get(key) === session && Number(session.activeReaders) === 0) {
-      destroySession(key, session).catch(() => {});
+      destroySession(key, session, 'stream-error').catch(() => {});
     }
-    res.destroy();
+    try { res.destroy(); } catch { /* ignore */ }
   });
-  stream.on('end', releaseReader);
-  stream.on('close', releaseReader);
+  stream.on('end', () => releaseReader('done'));
+  stream.on('close', () => releaseReader('closed'));
+  // `req.close` covers an aborted request; `res.close`/`finish` cover tunnels
+  // that close the response without propagating an abort to the request.
   req.on('close', () => {
-    releaseReader();
+    releaseReader('request-closed');
     try { stream.destroy(); } catch { /* ignore */ }
   });
+  res.on('close', () => {
+    releaseReader('client-closed');
+    try { stream.destroy(); } catch { /* ignore */ }
+  });
+  res.on('finish', () => releaseReader('finished'));
+  res.on('drain', () => { lastActivityAt = Date.now(); });
   stream.pipe(res);
 }
 
@@ -594,6 +808,7 @@ async function handleProbe(req, res, url) {
           cached: true,
           infoHash: session.infoHash,
           peers: Number(session.torrent.numPeers || 0),
+          speedBps: Number(session.verifiedSpeedBps || 0),
           latencyMs: Date.now() - startedAt,
           file: {
             name: cachedFile.name,
@@ -636,14 +851,18 @@ async function handleProbe(req, res, url) {
       });
     }
 
-    await readFirstBytes(file);
+    const sample = await sampleTorrentFile(file);
     session.verifiedAt = Date.now();
     session.verifiedKey = `${season}|${episode}|${Number.isInteger(fileIdx) ? fileIdx : ''}`;
+    session.verifiedSpeedBps = sample.speedBps;
     return sendJson(res, 200, {
       ok: true,
       infoHash: session.infoHash,
       peers: Number(session.torrent.numPeers || 0),
       downloadSpeed: Number(session.torrent.downloadSpeed || 0),
+      speedBps: sample.speedBps,
+      sampleBytes: sample.bytesRead,
+      sampleMs: sample.elapsedMs,
       latencyMs: Date.now() - startedAt,
       file: {
         name: file.name,
@@ -666,9 +885,9 @@ async function handleProbe(req, res, url) {
   } finally {
     releaseProbe?.();
     if (!failed && session) {
-      // A probe only needs a few bytes. Stop the background download so a
-      // probed-but-unused torrent does not keep filling the tmpfs until its
-      // idle TTL expires.
+      // A probe only needs a short sample. Stop the background download so a
+      // probed-but-unused torrent does not keep writing pieces until its idle
+      // TTL expires.
       try {
         const pieceCount = Number(session.torrent?.pieces?.length || 0);
         if (pieceCount > 0) session.torrent.deselect(0, pieceCount - 1, false);
@@ -679,7 +898,7 @@ async function handleProbe(req, res, url) {
     // Evict a dead session unless another request is streaming from it.
     if (failed && session && Number(session.activeReaders) === 0) {
       const key = sessionKey(magnet);
-      if (sessions.get(key) === session) await destroySession(key, session);
+      if (sessions.get(key) === session) await destroySession(key, session, 'probe-failed');
     }
   }
 }
@@ -704,11 +923,18 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'GET' && url.pathname === '/api/torrent/health') {
+    const memory = process.memoryUsage();
     return sendJson(res, 200, {
       status: 'healthy',
       ready: true,
       activeTorrents: sessions.size,
       maxActiveTorrents: MAX_ACTIVE_TORRENTS,
+      maxReadersPerTorrent: MAX_READERS_PER_TORRENT,
+      streamIdleTimeoutMs: STREAM_IDLE_TIMEOUT_MS,
+      dataBytes: await directoryUsageBytes(DOWNLOAD_DIR),
+      cacheMaxBytes: CACHE_MAX_BYTES,
+      heapUsedBytes: memory.heapUsed,
+      rssBytes: memory.rss,
       metadataTimeoutMs: METADATA_TIMEOUT_MS,
       downloadSpeed: client.downloadSpeed,
       uploadSpeed: client.uploadSpeed,
@@ -716,7 +942,8 @@ const server = http.createServer(async (req, res) => {
         infoHash: session.infoHash || '',
         peers: Number(session.torrent?.numPeers || 0),
         activeReaders: Number(session.activeReaders || 0),
-        progress: Number(session.torrent?.progress || 0)
+        progress: Number(session.torrent?.progress || 0),
+        speedBps: Number(session.verifiedSpeedBps || 0)
       }))
     });
   }

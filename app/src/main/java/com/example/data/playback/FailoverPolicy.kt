@@ -12,6 +12,9 @@ enum class PlaybackFailureKind { TRANSIENT, PERMANENT, DECODER, UNKNOWN }
 /** What the startup watchdog should do for the currently loading source. */
 enum class StartupDecision { CONTINUE, ADVANCE, EXHAUSTED }
 
+/** What the post-start watchdog should do when playback stops moving. */
+enum class PostStartDecision { CONTINUE, RETRY, ADVANCE }
+
 /**
  * Tunables for source failover. These are deliberately generous: a cold
  * torrent can spend ten seconds discovering metadata and several more fetching
@@ -29,6 +32,13 @@ data class FailoverTuning(
     val stallTimeoutMs: Long = 12_000L,
     /** Absolute ceiling for one source, even if it keeps trickling. */
     val maxSourceLifetimeMs: Long = 60_000L,
+    /**
+     * How long playback may stay buffered with a frozen position and buffer
+     * before the post-start watchdog re-resolves the source. This is the case
+     * the startup watchdog no longer covers: a torrent bridge that dies or
+     * starves an hour into a movie.
+     */
+    val postStartStallTimeoutMs: Long = 20_000L,
     /** Minimum gap between two automatic switches. */
     val switchCooldownMs: Long = 2_000L,
     /** Stop the automatic cascade and hand control back to the user. */
@@ -127,6 +137,21 @@ class FailoverPolicy(val tuning: FailoverTuning = FailoverTuning()) {
         } else {
             StartupDecision.CONTINUE
         }
+    }
+
+    /**
+     * Decide what to do after playback has already started but the position
+     * and buffer have both stopped moving.
+     *
+     * ExoPlayer only raises `onPlayerError` when a read fails. A torrent swarm
+     * that trickles just enough bytes to keep the socket alive, or a bridge
+     * that restarts under the same URL, leaves the player in `STATE_BUFFERING`
+     * indefinitely. Retry the same source once (it may just be a cold bridge
+     * session), then advance from the same position.
+     */
+    fun decidePostStartStall(msSinceProgressMs: Long, alreadyRetried: Boolean): PostStartDecision {
+        if (msSinceProgressMs < tuning.postStartStallTimeoutMs) return PostStartDecision.CONTINUE
+        return if (alreadyRetried) PostStartDecision.ADVANCE else PostStartDecision.RETRY
     }
 
     fun canAutoSwitch(autoSwitches: Int): Boolean = autoSwitches < tuning.maxAutoSwitches

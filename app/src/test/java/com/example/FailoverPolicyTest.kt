@@ -4,6 +4,7 @@ import androidx.media3.common.PlaybackException
 import com.example.data.playback.FailoverPolicy
 import com.example.data.playback.FailoverTuning
 import com.example.data.playback.PlaybackFailureKind
+import com.example.data.playback.PostStartDecision
 import com.example.data.playback.StartupDecision
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -126,6 +127,23 @@ class FailoverPolicyTest {
         assertEquals(500L, policy.cooldownRemainingMs(11_500L, lastSwitchAtMs = 10_000L))
         assertEquals(0L, policy.cooldownRemainingMs(12_000L, lastSwitchAtMs = 10_000L))
         assertEquals(0L, policy.cooldownRemainingMs(10_000L, lastSwitchAtMs = 0L))
+    }
+
+    @Test
+    fun postStartStallRetriesOnceThenAdvances() {
+        assertEquals(PostStartDecision.CONTINUE, policy.decidePostStartStall(19_999L, alreadyRetried = false))
+        assertEquals(PostStartDecision.RETRY, policy.decidePostStartStall(20_000L, alreadyRetried = false))
+        assertEquals(PostStartDecision.ADVANCE, policy.decidePostStartStall(20_000L, alreadyRetried = true))
+        // A source that resumes and stalls again gets one retry per activation;
+        // the caller resets `alreadyRetried` when the source changes.
+        assertEquals(PostStartDecision.RETRY, policy.decidePostStartStall(45_000L, alreadyRetried = false))
+    }
+
+    @Test
+    fun postStartStallWindowIsTunable() {
+        val patient = FailoverPolicy(FailoverTuning(postStartStallTimeoutMs = 30_000L))
+        assertEquals(PostStartDecision.CONTINUE, patient.decidePostStartStall(25_000L, alreadyRetried = false))
+        assertEquals(PostStartDecision.RETRY, patient.decidePostStartStall(30_000L, alreadyRetried = false))
     }
 
     @Test
