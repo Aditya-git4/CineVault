@@ -32,6 +32,15 @@ function isTorrentSource(source) {
  * then starves an hour later. Buckets keep the provider's audio/quality order
  * inside each tier while pushing clearly sub-bitrate swarms down.
  */
+/**
+ * A bridge that is merely overloaded did not judge the source at all. Treat
+ * that as unknown instead of dead, otherwise concurrent resolves would hide
+ * perfectly playable sources for the whole failure TTL.
+ */
+function isTransientProbeFailure(reason) {
+  return /capacity|busy|too many|retry shortly|temporar/i.test(String(reason || ''));
+}
+
 function speedBucket(source) {
   const bps = Number(source?.probeSpeedBps || 0);
   if (!(bps > 0)) return 1; // unknown (old bridge) — neutral
@@ -231,6 +240,8 @@ export class SourceVerifier {
         });
       } else if (result?.alive) {
         alive.push({ ...source, verified: null, alive: true });
+      } else if (result && isTransientProbeFailure(result.reason)) {
+        unknown.push({ ...source, verified: null });
       } else if (result) {
         failed.push({ ...source, verified: false });
       } else {

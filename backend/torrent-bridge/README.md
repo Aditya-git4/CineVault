@@ -33,7 +33,7 @@ match, it returns 404 instead of silently playing the wrong episode.
 | `TORRENT_BRIDGE_INTERNAL_TOKEN` | *(required)* | Shared secret, >= 16 chars |
 | `TORRENT_BRIDGE_PORT` | `8098` | Listen port |
 | `TORRENT_IDLE_TTL_SECONDS` | `600` | Destroy idle torrents after this |
-| `TORRENT_MAX_ACTIVE` | `6` | Max concurrent torrents (LRU eviction) |
+| `TORRENT_MAX_ACTIVE` | `8` | Max concurrent torrents (LRU eviction); keep >= probe concurrency |
 | `TORRENT_MAX_READERS_PER_TORRENT` | `4` | Concurrent HTTP readers per torrent |
 | `TORRENT_STREAM_IDLE_TIMEOUT_MS` | `25000` | Abort a stream that stops delivering bytes |
 | `TORRENT_CACHE_MAX_BYTES` | `6442450944` | Evict idle sessions above this disk usage (`0` disables) |

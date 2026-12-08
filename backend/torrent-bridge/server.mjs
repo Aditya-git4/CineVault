@@ -64,10 +64,11 @@ const PROBE_READ_DURATION_MS = Math.max(250, Number(process.env.TORRENT_PROBE_RE
 // the file delivered bytes keeps a later resolve from mislabelling it dead.
 const PROBE_CACHE_TTL_MS = Math.max(30_000, Number(process.env.TORRENT_PROBE_CACHE_TTL_MS || 300_000));
 // Each active torrent keeps every piece it downloaded, so bound how many exist
-// at once. Eight lets the verifier probe a whole Torrentio result set in
-// parallel; probes stop downloading after their sample and dead sessions are
-// evicted.
-const MAX_ACTIVE_TORRENTS = Math.max(1, Number(process.env.TORRENT_MAX_ACTIVE || 6));
+// at once. Keep this in step with the verifier's probe concurrency: a probe
+// holds a reader slot while it runs, so a lower bridge limit makes the extra
+// concurrent probes fail as "bridge at capacity" and hides playable sources.
+// Pieces live on disk now, so eight sessions cost heap, not gigabytes of RAM.
+const MAX_ACTIVE_TORRENTS = Math.max(1, Number(process.env.TORRENT_MAX_ACTIVE || 8));
 // WebTorrent writes pieces through an fs chunk store. This MUST be a real
 // volume, not a tmpfs: tmpfs pages are charged to the container's memory
 // cgroup, so a movie larger than the memory limit kills the bridge mid-stream.

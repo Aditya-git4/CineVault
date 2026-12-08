@@ -324,7 +324,9 @@ services:
       # Reuse a recent "this file delivered bytes" verdict instead of
       # re-discovering peers on an idle warm session.
       - TORRENT_PROBE_CACHE_TTL_MS=${TORRENT_PROBE_CACHE_TTL_MS:-300000}
-      - TORRENT_MAX_ACTIVE=${TORRENT_MAX_ACTIVE:-6}
+      # Keep this >= TORRENT_PROBE_CONCURRENCY: a running probe holds a reader
+      # slot, so a smaller limit rejects the extra probes as "at capacity".
+      - TORRENT_MAX_ACTIVE=${TORRENT_MAX_ACTIVE:-8}
       # Bound reader slots per torrent and abort streams that stop flowing.
       # This stops player retries from opening dozens of streams against the
       # same weak swarm and pinning its pieces forever.

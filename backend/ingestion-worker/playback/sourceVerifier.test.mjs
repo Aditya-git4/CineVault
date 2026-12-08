@@ -66,6 +66,32 @@ test('verify puts playable torrents first and drops failed ones', async () => {
   assert.ok(calls.some((url) => url.includes('/api/torrent/probe')));
 });
 
+test('verify keeps an overloaded-bridge source as unknown instead of dead', async () => {
+  const fetchImpl = async (url) => {
+    if (String(url).includes(HASH_A)) {
+      return jsonResponse({ ok: true, peers: 5, speedBps: 1_500_000, latencyMs: 700 });
+    }
+    return jsonResponse({ ok: false, reason: 'bridge at capacity', latencyMs: 5 });
+  };
+  const verifier = new SourceVerifier({
+    bridgeBaseUrl: 'http://bridge.local',
+    bridgeToken: TOKEN,
+    fetchImpl,
+    minVerified: 1,
+    concurrency: 2
+  });
+
+  const good = bridgeSource(HASH_A);
+  const overloaded = bridgeSource(HASH_B);
+  const result = await verifier.verify([overloaded, good], { season: 1, episode: 2 });
+
+  assert.equal(result.length, 2);
+  assert.equal(result[0].uri, good.uri);
+  assert.equal(result[0].verified, true);
+  assert.equal(result[1].uri, overloaded.uri);
+  assert.equal(result[1].verified, null);
+});
+
 test('verify keeps the original order when every probe fails', async () => {
   const fetchImpl = async () => jsonResponse({ ok: false, reason: 'bridge down' });
   const verifier = new SourceVerifier({
